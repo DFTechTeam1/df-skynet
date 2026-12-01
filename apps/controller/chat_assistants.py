@@ -18,7 +18,7 @@ from schemas.payload.chat_assistants import ContinueSessionPayload, CreateNewSes
 from middlewares.lang import current_lang
 from services.pusher import send_chat_insertion
 from services.rmq.publisher import publish_message
-from services.openrouter import GENERATE_PROMPT_INSTRUCTION, GUARDRAIL_INSTRUCTION, CHAT_ASSISTANT_INSTRUCTION
+from services.openrouter import CHAT_ASSISTANT_INSTRUCTION, GUARDRAIL_INSTRUCTION, generate_prompt_instruction
 from schemas.response import PaginationResponse, Response
 from schemas.format.chat_assistants import (
     ChatAttachment,
@@ -1494,15 +1494,6 @@ class ChatAssistantsController(CoreDependencies):
                 .values(updated_at=local_time())
             )
             await self.db.flush()
-            if schema.generate_prompt:
-                await self.db.execute(
-                    update(DfEngineChatAssistants)
-                    .where(
-                        DfEngineChatAssistants.session_id == session["id"],  # type: ignore
-                        DfEngineChatAssistants.will_generate_prompt.is_(True),  # type: ignore
-                    )
-                    .values(will_generate_prompt=False)
-                )
 
             logging.info(
                 f"{log_prefix} message saved: chat_id={user_chat.id} history_rows={len(history_rows)} "
@@ -1521,21 +1512,6 @@ class ChatAssistantsController(CoreDependencies):
                     for text in (GUARDRAIL_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
                 ]
                 guardrail_messages.append(user_message)
-
-            # A new params block goes with the other system messages, in front of the conversation
-            content_messages = [
-                *[m for m in history if m["role"] == "system"],
-                *[Message.build("system", text).to_payload() for text in [*new_system_texts, *guidelines]],
-                *[m for m in history if m["role"] != "system"],
-                user_message,
-                # The user's yes goes last and as a user turn: providers move system messages to the top, which would
-                # leave the assistant's own question as the last turn and make it ask again.
-                *(
-                    [Message.build("user", GENERATE_PROMPT_INSTRUCTION.strip()).to_payload()]
-                    if schema.generate_prompt
-                    else []
-                ),
-            ]
 
             # Every distinct file used in the chat so far plus the new ones, so a generation prompt can mention any
             all_attachments: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1558,6 +1534,23 @@ class ChatAssistantsController(CoreDependencies):
                     (sourceable_types[a["type"]], a["id"]),
                     {"uid": a["uid"], "id": a["id"], "sourceable_type": sourceable_types[a["type"]]},
                 )
+
+            # A new params block goes with the other system messages, in front of the conversation
+            content_messages = [
+                *[m for m in history if m["role"] == "system"],
+                *[Message.build("system", text).to_payload() for text in [*new_system_texts, *guidelines]],
+                *[m for m in history if m["role"] != "system"],
+                user_message,
+                *(
+                    [
+                        Message.build(
+                            "user", generate_prompt_instruction([a["uid"] for a in all_attachments.values()])
+                        ).to_payload()
+                    ]
+                    if schema.generate_prompt
+                    else []
+                ),
+            ]
 
             rmq_message = {
                 "type": "guardrail_validation" if prompt_validations else "chat_assistant",

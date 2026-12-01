@@ -1,7 +1,7 @@
 import pytest
 from sqlalchemy import select
 from services.mysql.model import DfEngineChatAssistants
-from services.openrouter import GENERATE_PROMPT_INSTRUCTION
+from services.openrouter import GENERATE_PROMPT_INSTRUCTION, generate_prompt_instruction
 from tests.helpers import attach_upload, feature_prompts, make_chat_session
 from middlewares.lang import resolve_message
 from schemas.payload.feature_management import FeatureTypes
@@ -56,7 +56,7 @@ async def test_yes_stores_guidelines_and_the_user_bubble_and_publishes(
     system_rows = [r for r in stored if r.role == "system"]
     assert [r.content for r in system_rows] == guidelines and {r.created_by for r in system_rows} <= {None}
     assert stored[-1].uid == yes_uid and stored[-1].role == "user" and stored[-1].content == "Yes, write it"
-    assert not any(r.will_generate_prompt for r in stored)  # the question was answered: the state is refreshed
+    assert any(r.will_generate_prompt for r in stored)  # still waiting until the worker writes the prompt
     assert GENERATE_PROMPT_INSTRUCTION.strip() not in [r.content for r in stored]
 
     message = chat_calls.published[0]
@@ -65,7 +65,9 @@ async def test_yes_stores_guidelines_and_the_user_bubble_and_publishes(
     assert {a["uid"] for a in message["all_attachments"]} == {file.uid}
     *_, yes_turn, instruction = message["content"]
     assert yes_turn["role"] == "user" and yes_turn["content"][0]["text"] == "Yes, write it"
-    assert instruction["role"] == "user" and instruction["content"][0]["text"] == GENERATE_PROMPT_INSTRUCTION.strip()
+    assert instruction["role"] == "user" and instruction["content"][0]["text"] == generate_prompt_instruction(
+        [file.uid]
+    )
     sent_system = [m["content"][0]["text"] for m in message["content"] if m["role"] == "system"]
     assert sent_system[len(sent_system) - len(guidelines) :] == guidelines
 
