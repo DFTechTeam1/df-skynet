@@ -215,7 +215,7 @@ async def test_a_provider_error_is_shown_as_openrouter_wrote_it(run):
         "user_id": "x",
     }
     out = await run(consumer.ServiceError(context={"upstream_body": json.dumps(body)}))
-    assert out.reply.content == "Provider returned error"
+    assert out.reply.content == "Provider returned error: video is not supported"
 
 
 @pytest.mark.parametrize(
@@ -224,6 +224,9 @@ async def test_a_provider_error_is_shown_as_openrouter_wrote_it(run):
         ({"error": {"message": "No credits"}}, "No credits"),
         ({"choices": [{"error": {"message": "Upstream died"}}]}, "Upstream died"),
         ('{"error": {"message": "From text"}}', "From text"),
+        ({"error": {"message": "Failed", "metadata": {"raw": '{"message":"too big"}'}}}, "Failed: too big"),
+        ({"error": {"message": "Failed", "metadata": {"raw": '{"error":{"message":"bad"}}'}}}, "Failed: bad"),
+        ({"error": {"metadata": {"raw": "plain text"}}}, "plain text"),
         ("<html>Bad gateway</html>", None),
         ({"error": {"message": None}}, None),
         ({"error": {"message": "   "}}, None),
