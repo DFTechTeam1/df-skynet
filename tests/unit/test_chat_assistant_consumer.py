@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 import pytest
 from services.mysql.model import DfEngineAttachments, DfEngineChatAssistants, DfEngineChatReferences
+from services.openrouter import GENERATE_PROMPT_INSTRUCTION, generate_prompt_instruction
 from services.rmq import consumer
 
 
@@ -132,7 +133,7 @@ async def test_a_written_prompt_keeps_every_file(run):
         {"uid": "u8", "id": 8, "sourceable_type": "DfEngineUploadFiles"},
     ]
     out = await run(_reply(has_generation_prompt=True), generate_prompt=True, all_attachments=files)
-    assert out.db.statements == []
+    assert len(out.db.statements) == 1  # only the flag clearing
     assert [type(r) for r in out.db.added].count(DfEngineChatReferences) == 2
     assert [type(r) for r in out.db.added].count(DfEngineAttachments) == 2
 
@@ -174,7 +175,7 @@ async def test_a_reply_with_files_always_names_them_in_its_text(run):
     out = await run(
         _reply(has_generation_prompt=True, content="```\nSCENE\n```"), generate_prompt=True, all_attachments=files
     )
-    assert out.reply.content == "```\nSCENE\n```\n\n<refer to u7>\n<refer to u8>"
+    assert out.reply.content == "```\nSCENE\n<refer to u7> <refer to u8>\n```"
 
 
 FILES = [
@@ -186,7 +187,7 @@ FILES = [
 @pytest.mark.asyncio
 async def test_only_the_missing_tags_are_added(run):
     out = await run(_reply(content="see <refer to u7> here"), attachments=FILES)
-    assert out.reply.content == "see <refer to u7> here\n\n<refer to u8>"
+    assert out.reply.content == "see <refer to u7> here <refer to u8>"
 
 
 @pytest.mark.asyncio
@@ -198,7 +199,7 @@ async def test_a_text_that_names_every_file_is_not_changed(run):
 @pytest.mark.asyncio
 async def test_the_error_reply_names_the_failed_messages_files_too(run):
     out = await run(consumer.ServiceError(), attachments=FILES)
-    assert out.reply.content.endswith("\n\n<refer to u7>\n<refer to u8>")
+    assert out.reply.content.endswith(" <refer to u7> <refer to u8>")
 
 
 @pytest.mark.asyncio
@@ -248,3 +249,69 @@ async def test_a_200_with_an_error_body_stores_its_message(run, monkeypatch):
     monkeypatch.setattr(FakeResult, "json", lambda self: {"error": {"message": "Model overloaded"}})
     out = await run("unused")
     assert out.reply.content == "Model overloaded" and out.reply.status_code == 502
+
+
+THREE = [{"uid": f"u{i}", "id": i, "sourceable_type": "DfEngineUploadFiles"} for i in (1, 2, 3)]
+TAGS = "<refer to u1> <refer to u2> <refer to u3>"
+
+
+@pytest.mark.parametrize(
+    "content, in_prompt, expected",
+    [
+        ("here are bla bla", False, f"here are bla bla {TAGS}"),
+        ("intro\n```\nSCENE\n```\nbye", True, f"intro\n```\nSCENE\n{TAGS}\n```\nbye"),
+        ("```\nx\n```", False, f"```\nx\n```\n\n{TAGS}"),
+        ("no fence", True, f"no fence {TAGS}"),
+        # near misses are repaired in place, not appended again
+        (
+            "<refer to u1 and < Refer  To U2 > and <refer to u3>",
+            False,
+            "<refer to u1> and <refer to u2> and <refer to u3>",
+        ),
+        # u1 is not satisfied by the tag of a longer uid
+        (
+            "<refer to u10> <refer to u2> <refer to u3>",
+            False,
+            "<refer to u10> <refer to u2> <refer to u3> <refer to u1>",
+        ),
+    ],
+)
+def test_with_reference_tags(content, in_prompt, expected):
+    assert consumer.with_reference_tags(content, THREE, in_prompt=in_prompt) == expected
+
+
+def _listed(*uids):
+    return [{"uid": uid, "source": "upload", "url": "https://x/a.png"} for uid in uids]
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_model_only_lists_gets_a_tag_and_a_reference_but_an_invented_one_does_not(run):
+    out = await run(_reply(content="plain", attachments=_listed("u2", "made-up")), all_attachments=THREE)
+    assert out.reply.content == "plain <refer to u2>"
+    assert [type(r) for r in out.db.added].count(DfEngineChatReferences) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_file_the_model_tags_gets_a_reference(run):
+    out = await run(_reply(content="as in <refer to u3>"), attachments=THREE[:1], all_attachments=THREE)
+    assert out.reply.content == "as in <refer to u3> <refer to u1>"
+    assert [type(r) for r in out.db.added].count(DfEngineChatReferences) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_files_of_a_replaced_prompt_are_ignored(run):
+    out = await run(_reply(has_generation_prompt=True, attachments=_listed("u2")), all_attachments=THREE)
+    assert "<refer to" not in out.reply.content
+
+
+@pytest.mark.asyncio
+async def test_a_normal_message_never_touches_the_waiting_flags(run):
+    out = await run(_reply(will_generate_prompt=True))
+    assert out.db.statements == []
+
+
+def test_the_prompt_instruction_requires_every_tag():
+    instruction = generate_prompt_instruction(["u1", "u2", "u3"])
+    assert instruction.startswith(GENERATE_PROMPT_INSTRUCTION.strip())
+    assert "<refer to u1>\n<refer to u2>\n<refer to u3>" in instruction
+    assert generate_prompt_instruction([]) == GENERATE_PROMPT_INSTRUCTION.strip()

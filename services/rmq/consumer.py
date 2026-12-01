@@ -1,3 +1,4 @@
+import re
 import json
 import asyncio
 from decimal import Decimal
@@ -130,15 +131,35 @@ def token_counts(usage: dict[str, Any]) -> tuple[int, int]:
     return usage.get("total_tokens") or 0, cached
 
 
-def with_reference_tags(content: str, refs: list[dict[str, Any]]) -> str:
-    """`content` with a `<refer to {uid}>` tag at the end for every file in `refs` the text does not mention yet.
+def tag_pattern(uid: str) -> re.Pattern[str]:
+    """A file's tag, including near misses: extra spaces, different case or no closing '>'."""
+    return re.compile(rf"<\s*refer\s+to\s+{re.escape(uid)}(?![\w-])(?:\s*>)?", re.IGNORECASE)
 
-    A reply that carries files always names them in its text, whatever the model wrote.
+
+def with_reference_tags(
+    content: str, refs: list[dict[str, Any]], in_prompt: bool = False, chat_id: int | None = None
+) -> str:
+    """`content` where every file in `refs` is named as exactly `<refer to {uid}>`, whatever the model wrote.
+
+    Near-miss tags are rewritten. Tags still missing go at the end: of the fenced prompt when `in_prompt`, so
+    copying the prompt keeps them, else of the text.
     """
-    missing = [uid for uid in dict.fromkeys(r["uid"] for r in refs) if f"<refer to {uid}>" not in content]
+    missing = []
+    for uid in dict.fromkeys(r["uid"] for r in refs):
+        content, found = tag_pattern(uid).subn(f"<refer to {uid}>", content)
+        if not found:
+            missing.append(f"<refer to {uid}>")
     if not missing:
         return content
-    return content + "\n\n" + "\n".join(f"<refer to {uid}>" for uid in missing)
+
+    logging.warning("adding %s reference tag(s) the reply did not have, chat_id=%s", len(missing), chat_id)
+    tags = " ".join(missing)
+    content = content.rstrip()
+    if in_prompt and content.count("```") >= 2:
+        head, _, tail = content.rpartition("```")
+        return f"{head.rstrip()}\n{tags}\n```{tail}"
+
+    return content + ("\n\n" if content.endswith("```") else " ") + tags
 
 
 def assistant_row(
@@ -385,17 +406,27 @@ async def handle_chat_assistant(payload: dict[str, Any]) -> None:
             (exc.error or {}).get("upstream_status", exc.status_code) if isinstance(exc, ServiceError) else 502
         )
 
+    # Files the model says its reply uses; dropped with the reply's text if that is replaced below
+    named = {a.uid for a in reply.attachments} if reply else set()
     has_prompt = bool(reply and reply.has_generation_prompt)
     will_prompt = bool(reply and reply.will_generate_prompt)
     if has_prompt and not payload.get("generate_prompt"):
         logging.warning("prompt written without a yes for chat_id=%s, asking first", payload["chat_id"])
         content = resolve_message("chat_assistant_confirm_generate_prompt", payload["lang"])
         has_prompt, will_prompt = False, True
+        named = set()
     will_prompt = will_prompt and not has_prompt
 
     # The files this reply carries (every file of the chat for a written prompt, else the message's own)
     refs = (payload.get("all_attachments", []) if has_prompt else []) or payload.get("attachments", [])
-    content = with_reference_tags(content, refs)
+    if reply:
+        # Plus any other file of this chat the model listed or tagged; a uid it made up matches none
+        refs = refs + [
+            r
+            for r in payload.get("all_attachments", [])
+            if r not in refs and (r["uid"] in named or tag_pattern(r["uid"]).search(content))
+        ]
+    content = with_reference_tags(content, refs, in_prompt=has_prompt, chat_id=payload["chat_id"])
 
     total_tokens, cached_tokens = token_counts(usage)
     async with make_session(DB_ASYNC_URL)() as db:
@@ -413,6 +444,17 @@ async def handle_chat_assistant(payload: dict[str, Any]) -> None:
         )
         db.add(chat)
         await db.flush()
+        # The "yes" is used up only once it was answered; after any failure the user can send it again
+        if ok and payload.get("generate_prompt"):
+            await db.execute(
+                update(DfEngineChatAssistants)
+                .where(
+                    DfEngineChatAssistants.session_id == payload["session_id"],  # type: ignore
+                    DfEngineChatAssistants.id < payload["chat_id"],  # type: ignore
+                    DfEngineChatAssistants.will_generate_prompt.is_(True),  # type: ignore
+                )
+                .values(will_generate_prompt=False)
+            )
         if not ok:
             await db.execute(
                 update(DfEngineChatAssistants)
