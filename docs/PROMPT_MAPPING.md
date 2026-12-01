@@ -12,6 +12,12 @@ Applied everywhere in the app.
 | `image-edit.md` | Editing an image |
 | `nfsw.md` | Global (NSFW) content rules |
 
+## Chat session
+
+| File | Used when |
+|---|---|
+| `chatbot.md` | System prompt of every new chat assistant session (feature `chat_assistant`, not attached to a menu) |
+
 ## Element page
 
 | File | Asset type |
@@ -34,5 +40,6 @@ Applied everywhere in the app.
 |---|---|
 | `video-led-fullgen.md` | Full video generation (LED flow) |
 | `image-led-fullgen.md` | Full image generation (LED flow) |
+| `enhance-led-full.md` | Writing the final image / video prompt (feature `enhance_prompt`) |
 
 > Note: these files are referenced but not yet created in this repo.

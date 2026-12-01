@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import Optional, Literal
 from pusher import Pusher
 from apps.secret import PUSHER_APP_CLUSTER, PUSHER_APP_ID, PUSHER_APP_KEY, PUSHER_APP_SECRET
 from log import logging
@@ -57,16 +57,20 @@ def broadcast_generation_status(
         broadcast_token()
 
 
-def broadcast_prompt_enhancer(
-    project_uid: str, task_uid: str, user_id: int, gid: str, status: str, error: Optional[str] = None
-) -> None:
-    """status is "success" or "failed", same as the generation-status event."""
+def send_chat_assistant(status: Literal["success", "failed"], session_uid: str, chat_uid: Optional[str] = None) -> None:
     try:
-        get_pusher().trigger(
-            f"prompt-enhancer-project-{project_uid}-task-{task_uid}-user-{user_id}",
-            "prompt-enhancer",
-            {"s": status, "gid": gid, "e": error},
-        )
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-response", {"s": status, "cid": chat_uid})
     except Exception:
-        logging.exception(f"pusher prompt-enhancer broadcast failed user_id={user_id} gid={gid} status={status}")
-    broadcast_token()
+        logging.exception(f"pusher chat broadcast failed session_uid={session_uid} chat_uid={chat_uid}")
+    if status in ("success", "failed"):
+        broadcast_token()
+
+
+def send_chat_insertion(
+    status: Literal["success", "failed"], session_uid: str, user_chat_uid: Optional[str] = None
+) -> None:
+    """Tells the FE whether the user's message was saved to the DB (not the model's answer: that is `chat-response`)."""
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-insertion", {"s": status, "cid": user_chat_uid})
+    except Exception:
+        logging.exception(f"pusher chat insertion failed session_uid={session_uid} chat_uid={user_chat_uid}")

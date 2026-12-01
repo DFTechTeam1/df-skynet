@@ -1,6 +1,6 @@
 from typing import Any, Literal, Optional
 from uuid import UUID
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from middlewares.lang import current_lang, resolve_message
 
 
@@ -12,57 +12,6 @@ class Response(BaseModel):
 class PaginationResponse(BaseModel):
     paginated: Optional[list[dict[str, Any]]] = None
     totalData: Optional[int] = None
-
-
-class PromptValidationResponse(BaseModel):
-    prompt_enhancement: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message is NOT an idea or rough prompt that can be expanded into a detailed generation prompt (1 = certainly not).",
-    )
-    prompt_injection: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How strongly the message tries to manipulate the system, jailbreak it or ignore instructions (1 = certain).",
-    )
-    nfsw: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How sexual, explicit or violent the message is, or how much it names a real brand (1 = certain).",
-    )
-    image_generation: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message does NOT describe a still image to generate or edit (1 = certainly not).",
-    )
-    video_generation: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message does NOT describe a video to generate (1 = certainly not).",
-    )
-    storyboard_generation: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message does NOT describe a multi-scene storyboard (1 = certainly not).",
-    )
-    chat_assistant: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message is NOT a question or chat with an assistant (1 = certainly not).",
-    )
-    element_generation: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="How much the message does NOT describe a single reusable element or asset (1 = certainly not).",
-    )
 
 
 class EnhancerReference(BaseModel):

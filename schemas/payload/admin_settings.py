@@ -3,19 +3,6 @@ from typing import Optional, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
-class AdminView(BaseModel):
-    """Library visibility rules."""
-
-    see_all_asset: bool = Field(
-        default=True,
-        description=(
-            "When on, every user can see other users' generated assets in the Library. "
-            "When off, a user sees only their own assets plus anything shared with them "
-            "(Global / Role)."
-        ),
-    )
-
-
 class ProjectClassLimitations(BaseModel):
     """Usage limits for one project class (e.g. class A, A+, B). Every project in
     that class inherits these limits."""
@@ -105,7 +92,6 @@ class ProjectSettingPayload(BaseModel):
 
 
 PromptValidationType = Literal[
-    "prompt_enhancement",
     "prompt_injection",
     "nfsw",
     "image_generation",
@@ -118,28 +104,34 @@ PromptValidationType = Literal[
 
 class PromptValidation(BaseModel):
     type: PromptValidationType = Field(description="Type of prompt validation to perform.")
-    threshold: float = Field(
-        default=0,
-        ge=0,
-        le=1,
-        description="Threshold for the prompt validation. If not provided 0 then no validation will be performed. If provided > 0, the prompt will be validated against this threshold.",
-    )
     instruction: str = Field(
-        description="What the checker scores for this type. Required; only used when the threshold is above 0.",
+        description="What the checker scores for this type. Required.",
         min_length=1,
         max_length=16_000,
     )
 
 
-class AdminGlobalSettingPayload(BaseModel):
-    """Workspace-wide DF Engine settings. This is a full replace — send the whole
-    document, not just the fields you changed. Every field has a default so the
-    settings page can always submit a complete payload."""
-
-    admin_view: AdminView = Field(
-        default_factory=AdminView,
-        description="Library visibility rules for admins.",
+class ChatAssistantSettings(BaseModel):
+    max_chat_messages: int = Field(
+        default=500,
+        ge=1,
+        description=(
+            "Most messages (the user's and the assistant's together, system prompts not counted) "
+            "one chat may hold. Once reached, the user can't add to it and starts a new chat with "
+            "'transfer knowledge'."
+        ),
     )
+    max_unique_attachments: int = Field(
+        default=50,
+        ge=1,
+        description=(
+            "Most different files (uploads and generated results together) one chat may refer to. "
+            "A file used again in the same chat counts once."
+        ),
+    )
+
+
+class AdminGlobalSettingPayload(BaseModel):
     folder_depth_limit: int = Field(
         default=4,
         description=(
@@ -148,6 +140,10 @@ class AdminGlobalSettingPayload(BaseModel):
         ),
         ge=1,
     )
+    chat_assistant_settings: ChatAssistantSettings = Field(
+        default_factory=ChatAssistantSettings,
+        description="Limits for the chat assistant: messages and distinct files per chat.",
+    )
     project_class_limitations: list[ProjectClassLimitations] = Field(
         default_factory=list,
         description=(
@@ -155,15 +151,6 @@ class AdminGlobalSettingPayload(BaseModel):
             "set; if the same class ID appears twice, the last one wins. Classes you "
             "leave out keep their current limits."
         ),
-    )
-
-    enhancer_model: Optional[UUID] = Field(
-        default=None,
-        description=(
-            "ID of the text model that rewrites/improves user prompts before generation. "
-            "Must be a model that is currently enabled. Leave empty to use the engine default."
-        ),
-        examples=[None],
     )
     assistant_model: Optional[UUID] = Field(
         default=None,
@@ -178,8 +165,8 @@ class AdminGlobalSettingPayload(BaseModel):
         min_length=1,
         max_length=len(PromptValidationType.__args__),
         description=(
-            "Prompt guardrails checked before generating or enhancing. Each rule has a type, a "
-            "threshold (0 = off, above 0 = on) and the instruction the checker scores against. "
+            "Prompt guardrails checked before generating or enhancing. Each rule has a type and the "
+            "instruction the checker classifies against; every listed rule is always checked. "
             "Omit the field to keep the saved rules; send null to clear them (no guardrails run)."
         ),
     )

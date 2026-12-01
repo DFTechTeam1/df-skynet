@@ -5,7 +5,7 @@ from schemas.format.files import UserGeneratedFile, UserUploadedFile
 from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineUploadFiles, Employees, Users
 from services.mysql.model.df_engine_generations import GenerationKinds, GenerationStatuses
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
-from utils.formatter import format_idr, format_usd, format_user_employees
+from utils.formatter import format_idr, format_thumbnail_url, format_usd, format_user_employees
 from utils.serializer import serialize
 
 MAIN_GENERATIONS = "main_generations"
@@ -13,7 +13,7 @@ UPLOADED_FILES = "uploaded_files"
 SEARCHABLE_FIELDS = ["name", "path", "task"]
 FILTER_FIELDS = ["project_uid", "task_uid", "song_uid", "kind"]
 GENERATION_KINDS = (GenerationKinds.image, GenerationKinds.image_edit, GenerationKinds.video)
-HEAVY_FIELDS = {"full_prompt", "before_enhance", "parameter"}
+HEAVY_FIELDS = {"finalized_prompt", "parameter"}
 PROMPT_INDEX_CHARS = 2000
 _USERS = (
     selectinload(DfEngineGenerationResults.created_by_user)
@@ -83,6 +83,7 @@ def build_generation_doc(result: DfEngineGenerationResults) -> dict[str, Any]:
         id=row["id"],
         kind=generation["kind"],
         file_uid=row["uid"],
+        thumbnail=format_thumbnail_url(row.get("thumbnail")),
         generation_uid=generation["uid"],
         parent_id=row["parent_id"],
         name=row["name"],
@@ -100,7 +101,7 @@ def build_generation_doc(result: DfEngineGenerationResults) -> dict[str, Any]:
         cost_usd=format_usd(generation["cost"]),
         cost_idr=format_idr(generation["cost"], USD_TO_IDR_RATE),
         model=(generation.get("model_option") or {}).get("name"),
-        prompt=(generation["prompt"] or "")[:PROMPT_INDEX_CHARS] or None,
+        raw_prompt=(generation["raw_prompt"] or "")[:PROMPT_INDEX_CHARS] or None,
         creator=format_user_employees(row.get("created_by_user")),
         updater=format_user_employees(row.get("updated_by_user")),
         action=None,
@@ -117,6 +118,7 @@ def build_upload_doc(file: DfEngineUploadFiles) -> dict[str, Any]:
     doc = UserUploadedFile(
         id=row["id"],
         file_uid=row["uid"],
+        thumbnail=format_thumbnail_url(row.get("thumbnail")),
         name=row["name"],
         path=row["path"],
         task_uid=task.get("uid"),

@@ -82,8 +82,9 @@ class DfEngineGenerations(SQLModel, table=True):
             BIGINT(unsigned=True), ForeignKey("project_song_lists.id", ondelete="SET NULL"), nullable=True
         ),
     )
-    prompt: str = Field(sa_column=Column(Text, nullable=False))
+    raw_prompt: str = Field(sa_column=Column(Text, nullable=False))
     full_prompt: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    finalized_prompt: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
     parameter: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON(none_as_null=True), nullable=True))
     status: GenerationStatuses = Field(
         default=GenerationStatuses.queued, sa_column=Column(Enum(GenerationStatuses), nullable=False)
@@ -101,10 +102,6 @@ class DfEngineGenerations(SQLModel, table=True):
     enhance_id: Optional[int] = Field(
         default=None,
         sa_column=Column(BIGINT(unsigned=True), ForeignKey("df_engine_generations.id"), nullable=True),
-    )
-    chat_id: Optional[int] = Field(
-        default=None,
-        sa_column=Column(BIGINT(unsigned=True), ForeignKey("df_engine_chat_assistants.id"), nullable=True),
     )
     color_code: Optional[str] = Field(default=None, sa_column=Column(String(7), nullable=True, server_default=None))
     x_min: Optional[Decimal] = Field(default=None, sa_column=Column(DECIMAL(10, 2), nullable=True))
