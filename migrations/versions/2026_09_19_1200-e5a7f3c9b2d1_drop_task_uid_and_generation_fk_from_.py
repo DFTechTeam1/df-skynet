@@ -35,6 +35,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Downgrade schema."""
+    # without the FK, queue rows can outlive their generation; unlink those or the FK can't be re-created
+    op.execute(
+        f"UPDATE {TABLE} q LEFT JOIN df_engine_generations g ON g.id = q.generation_id "
+        "SET q.generation_id = NULL WHERE g.id IS NULL"
+    )
     op.add_column(TABLE, sa.Column("task_uid", sa.String(36), nullable=False, server_default=""))
     op.create_index(TASK_UID_INDEX, TABLE, ["task_uid"])
     op.create_foreign_key(FK_NAME, TABLE, "df_engine_generations", ["generation_id"], ["id"])
