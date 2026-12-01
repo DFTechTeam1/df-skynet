@@ -30,7 +30,6 @@ celery_app.conf.update(
     task_routes={
         "df_engine.image_generation": {"queue": "image_generation"},
         "df_engine.video_generation": {"queue": "video_generation"},
-        "df_engine.prompt_enhancement": {"queue": "prompt_enhancement"},
         "df_engine.udin_uploader": {"queue": "udin_uploads"},
         "df_engine.udin_sweep": {"queue": "udin_uploads"},
         "df_engine.video_thumbnail": {"queue": "udin_uploads"},

@@ -37,10 +37,57 @@ def upgrade() -> None:
     )
 
 
+def _delete_unrepresentable_generations() -> None:
+    """The foreign keys onto generations don't cascade, so dependent rows are removed (or unlinked) first."""
+    doomed = "(g.kind = 'prompt_validation' OR g.menu_id IS NULL OR g.feature_id IS NULL)"
+    join = f"JOIN {TABLE_NAME} g ON g.id ="
+    results = "df_engine_generation_results"
+
+    # grandchildren: rows pointing at a child of a doomed generation
+    op.execute(
+        "DELETE t FROM df_engine_scene_shots t JOIN df_engine_storyboard_scenes s ON s.id = t.scene_id "
+        f"{join} s.story_id WHERE {doomed}"
+    )
+    op.execute(
+        "DELETE t FROM df_engine_generation_reconciliation_issues t "
+        f"JOIN df_engine_generation_uploads u ON u.id = t.upload_id {join} u.generation_id WHERE {doomed}"
+    )
+    op.execute(
+        f"DELETE t FROM df_engine_generation_references t JOIN {results} r ON r.id = t.result_id "
+        f"{join} r.generation_id WHERE {doomed}"
+    )
+    op.execute(
+        f"UPDATE {results} t JOIN {results} r ON r.id = t.parent_id {join} r.generation_id "
+        f"SET t.parent_id = NULL WHERE {doomed}"
+    )
+
+    # optional links from rows that may survive
+    for table, column in (("df_engine_video_generation_details", "enhancer_id"), (TABLE_NAME, "enhance_id")):
+        op.execute(f"UPDATE {table} t {join} t.{column} SET t.{column} = NULL WHERE {doomed}")
+
+    # direct children
+    for table, column in (
+        ("df_engine_generation_reconciliation_issues", "generation_id"),
+        ("df_engine_generation_references", "generation_id"),
+        (results, "generation_id"),
+        ("df_engine_generation_uploads", "generation_id"),
+        ("df_engine_storyboard_scenes", "story_id"),
+        ("df_engine_storyboard_details", "generation_id"),
+        ("df_engine_keyframe_details", "generation_id"),
+        ("df_engine_motion_details", "generation_id"),
+        ("df_engine_video_generation_details", "generation_id"),
+        ("df_engine_upload_file_references", "generation_id"),
+        ("df_engine_queues", "generation_id"),
+    ):
+        op.execute(f"DELETE t FROM {table} t {join} t.{column} WHERE {doomed}")
+
+    op.execute(f"DELETE g FROM {TABLE_NAME} g WHERE {doomed}")
+
+
 def downgrade() -> None:
     """Downgrade schema. Rows with no menu/feature (prompt_validation and any other kind written
     after the upgrade) can't exist under the old NOT NULL schema, so they are deleted first."""
-    op.execute(f"DELETE FROM {TABLE_NAME} WHERE kind = 'prompt_validation' OR menu_id IS NULL OR feature_id IS NULL")
+    _delete_unrepresentable_generations()
     op.alter_column(
         TABLE_NAME,
         "kind",

@@ -266,7 +266,7 @@ async def validate_prompt(
 
 
 async def enhance_prompt(
-    prompt: str, model_id: str, api_key: str, user_id: int, image_urls: list[str] | None = None, timeout: int = 10
+    prompt: str, model_id: str, api_key: str, user_id: int, image_urls: list[str] | None = None
 ) -> dict:
     """Returns OpenRouter's raw `/responses` body so the caller can persist
     status_code/usage alongside the generated text."""
@@ -292,7 +292,7 @@ async def enhance_prompt(
             }
         ]
 
-    caller = APICaller(base_url=OPENROUTER_BASE_URL, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
+    caller = APICaller(base_url=OPENROUTER_BASE_URL, headers={"Authorization": f"Bearer {api_key}"})
     try:
         response = await caller.openrouter(
             "POST",

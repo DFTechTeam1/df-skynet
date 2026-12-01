@@ -1731,56 +1731,6 @@ class GenerationsController(CoreDependencies):
         return response
 
     @controller.get(
-        "/generation-enhance-results/{generation_uid}",
-        summary="Fetch enhanced prompt result.",
-        description="Call this after the `prompt-enhancer` Pusher event reports success to fetch the enhanced prompt.",
-        status_code=status.HTTP_200_OK,
-        tags=["Generations"],
-        response_model=Response,
-    )
-    async def generation_with_generation_uid_to_fetch_enhance_result(
-        self, generation_uid: UUID = Path(description="Generation UID returned by the enhance endpoint.")
-    ) -> Response:
-        response = Response()
-        user_id = int(self.user["user_id"])
-        try:
-            filters = [
-                DfEngineGenerations.uid == str(generation_uid),  # type: ignore
-                DfEngineGenerations.kind == GenerationKinds.enhancer,  # type: ignore
-            ]
-            if not has_override(self.user["roles"]):
-                filters.append(DfEngineGenerations.created_by == user_id)  # type: ignore
-            generation = await query(self.db, DfEngineGenerations, filters=tuple(filters), fetch_one=True)
-            if not generation:
-                raise DataNotFoundError(message="enhanced_prompt_not_found")
-            if generation.status == GenerationStatuses.failed:
-                try:
-                    error = (json.loads(generation.response or "{}").get("error") or {}).get("message")
-                except (ValueError, AttributeError):
-                    error = None
-                error = error or resolve_message("prompt_enhance_failed", current_lang.get())
-                return JSONResponse(
-                    {"message": error, "data": None, "error": error},
-                )  # type: ignore
-            if generation.status != GenerationStatuses.success:
-                return JSONResponse(  # type: ignore
-                    {"message": resolve_message("enhance_not_ready", current_lang.get()), "data": None}
-                )
-
-            response.data = PromptEnhancerResult(
-                prompt=generation.response,  # type: ignore
-                enhance_uid=generation.uid,  # type: ignore
-                references=(generation.parameter or {}).get("references", []),  # type: ignore
-            )
-            logging.info(f"user={user_id} fetched enhance result gid={generation_uid}")
-        except BaseError:
-            raise
-        except Exception:
-            logging.error(traceback.format_exc())
-            raise ServiceError()
-        return response
-
-    @controller.get(
         "/generation-main-results/{generation_uid}",
         summary="Fetch generation main result.",
         description="Poll this once a generation finishes (e.g. after a Pusher success event) to fetch the final generated file record.",
