@@ -93,7 +93,6 @@ class GenerationReference(IconKind, GeneratedUrl, HumanizeFilesize, HumanizeTime
     version: Optional[int] = None
     task: Optional[str] = None
     model: Optional[str] = None
-    raw_prompt: Optional[str] = None
     finalized_prompt: Optional[str] = None
     parameter: Optional[dict[str, Any]] = None
     creator: Optional[dict[str, Any]] = None
@@ -119,7 +118,6 @@ class GenerationVariant(IconKind, GeneratedUrl, HumanizeFilesize, HumanizeTimezo
     cost_usd: Optional[str] = None
     cost_idr: Optional[str] = None
     model: Optional[str] = None
-    raw_prompt: Optional[str] = None
     finalized_prompt: Optional[str] = None
     parameter: Optional[dict[str, Any]] = None
     creator: Optional[dict[str, Any]] = None
