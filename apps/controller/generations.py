@@ -862,17 +862,25 @@ class GenerationsController(CoreDependencies):
             except IntegrityError:
                 raise DataNotFoundError(message="project_task_not_found")
 
-            """Insert reference records using data already fetched via get_uploaded_files/get_generation_files"""
-            reference_links = [
-                *(DfEngineUploadFileReferences(generation_id=generation.id, file_id=f["id"]) for f in uploaded_files),
+            # Save the source reference first. udin_uploader treats the lowest-id generation reference of an
+            # image_edit as its source, and files the new version under that image's original.
+            if schema.source == "upload":
+                self.db.add(DfEngineUploadFileReferences(generation_id=generation.id, file_id=target_file["id"]))
+            else:
+                self.db.add(DfEngineGenerationReferences(generation_id=generation.id, result_id=target_file["id"]))
+            await self.db.flush()
+            extra_references = [
                 *(
-                    DfEngineGenerationReferences(generation_id=generation.id, result_id=f["id"])
-                    for f in generated_files
+                    DfEngineUploadFileReferences(generation_id=generation.id, file_id=file_id)
+                    for file_id in upload_reference_ids
+                ),
+                *(
+                    DfEngineGenerationReferences(generation_id=generation.id, result_id=result_id)
+                    for result_id in generated_reference_ids
                 ),
             ]
-            if reference_links:
-                self.db.add_all(reference_links)
-                await self.db.flush()
+            if extra_references:
+                self.db.add_all(extra_references)
 
             # Record the passed guardrail call, linked to its generation (that's how it reaches the project)
             if validation_fields:
