@@ -17,10 +17,11 @@ async def _employee(db_session, employee_uid):
 
 async def _latest_log_for(db_session, name: str) -> DfEngineExternalApiCalls:
     await db_session.rollback()  # see the API's own session's committed writes (REPEATABLE READ)
+    # order by pk: sorting by created_at filesorts the big payload columns and can run out of sort memory
     logs = (
         (
             await db_session.execute(
-                select(DfEngineExternalApiCalls).order_by(DfEngineExternalApiCalls.created_at.desc()).limit(20)
+                select(DfEngineExternalApiCalls).order_by(DfEngineExternalApiCalls.id.desc()).limit(20)
             )
         )
         .scalars()

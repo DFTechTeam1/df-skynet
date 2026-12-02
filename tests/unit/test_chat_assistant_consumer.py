@@ -71,6 +71,11 @@ def run(monkeypatch):
     monkeypatch.setattr(consumer, "make_session", lambda url: db)
     monkeypatch.setattr(consumer, "send_chat_assistant", lambda *args: pushes.append(args))
 
+    async def no_max_check(payload):
+        """The max-messages check runs its own queries on the fake db; these tests count the handler's statements."""
+
+    monkeypatch.setattr(consumer, "notify_if_max_reached", no_max_check)
+
     async def go(content, **payload):
         async def call(**kwargs):
             if isinstance(content, Exception):
