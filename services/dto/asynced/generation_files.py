@@ -2,7 +2,7 @@ from uuid import UUID
 from typing import Any, Optional
 from services.redis import get_json, set_json
 from sqlalchemy import or_, and_, func, select
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import selectinload
 from services.mysql.model import (
     DfEngineGenerationFavourites,
     DfEngineGenerations,
@@ -34,7 +34,6 @@ from services.dto.format_response import (
     GenerationResultRecord,
     GenerationReferenceRecord,
     favourited_at_of,
-    prompt_fields,
     UploadedReferenceRecord,
 )
 
@@ -79,7 +78,7 @@ def _build_variant(
         cost_usd=format_usd(generation.get("cost")),
         cost_idr=format_idr(generation.get("cost"), USD_TO_IDR_RATE),
         model=(generation.get("model_option") or {}).get("name"),
-        **prompt_fields(generation),
+        finalized_prompt=generation.get("raw_prompt"),
         parameter=generation.get("parameter"),
         creator=format_user_employees(variant.get("created_by_user")),
         updater=format_user_employees(variant.get("updated_by_user")),
@@ -130,41 +129,28 @@ async def overlay_favourites(
 
 
 async def overlay_prompts(ctx: ConnectionContext, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fill `parameter`, `raw_prompt` and `finalized_prompt` on search hits; they are kept out of the search index because
+    """Fill `parameter` and `finalized_prompt` on search hits; they are kept out of the search index because
     they can exceed its record size limit (see `HEAVY_FIELDS` in services/search/docs.py)."""
     uids = {record["file_uid"] for record in records if record.get("file_uid")}
     if not uids:
         return records
-    enhancer = aliased(DfEngineGenerations)
     rows = await query(
         ctx.db,
         DfEngineGenerationResults,
         columns=(
             DfEngineGenerationResults.uid,
             DfEngineGenerations.parameter,
-            DfEngineGenerations.enhance_id,
-            DfEngineGenerations.finalized_prompt,
-            enhancer.raw_prompt,
+            DfEngineGenerations.raw_prompt,
         ),
-        joins=(
-            (DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id),
-            (enhancer, enhancer.id == DfEngineGenerations.enhance_id, True),
-        ),
+        joins=((DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id),),
         filters=(DfEngineGenerationResults.uid.in_(uids),),  # type: ignore
     )
     by_uid = {row[0]: row[1:] for row in rows}
     for record in records:
         if found := by_uid.get(record.get("file_uid")):
             record["parameter"] = found[0]
-            record.update(
-                prompt_fields(
-                    {
-                        "enhance_id": found[1],
-                        "finalized_prompt": found[2],
-                        "enhancer": {"raw_prompt": found[3]},
-                    }
-                )
-            )
+            record.pop("raw_prompt", None)  # search-only index field
+            record["finalized_prompt"] = found[1]
     return records
 
 
@@ -385,7 +371,7 @@ async def get_generation_main_refactored(
                     version=source["version"],
                     created_at=source["created_at"],
                     model=(source_generation.get("model_option") or {}).get("name"),
-                    **prompt_fields(source_generation),
+                    finalized_prompt=source_generation.get("raw_prompt"),
                     parameter=source_generation.get("parameter"),
                     creator=format_user_employees(source.get("created_by_user")),
                     updater=format_user_employees(source.get("updated_by_user")),
@@ -439,7 +425,7 @@ async def get_generation_main_refactored(
                     cost_usd=format_usd(record["cost"]),
                     cost_idr=format_idr(record["cost"], USD_TO_IDR_RATE),
                     model=(record["model_option"] or {}).get("name"),
-                    **prompt_fields(record),
+                    finalized_prompt=record.get("raw_prompt"),
                     parameter=record["parameter"],
                     references=references,
                     variants=variants,
@@ -641,7 +627,7 @@ def _failed_upload_variant(record: dict[str, Any]) -> dict[str, Any]:
         cost_usd=format_usd(record["cost"]),
         cost_idr=format_idr(record["cost"], USD_TO_IDR_RATE),
         model=(record["model_option"] or {}).get("name"),
-        **prompt_fields(record),
+        finalized_prompt=record.get("raw_prompt"),
         parameter=record["parameter"],
         creator=format_user_employees(record.get("created_by_user")),
     ).model_dump(mode="json")
@@ -802,7 +788,7 @@ async def get_archieved_files(
                 cost_usd=format_usd(record["cost"]),
                 cost_idr=format_idr(record["cost"], USD_TO_IDR_RATE),
                 model=(record.get("model_option") or {}).get("name"),
-                **prompt_fields(record),
+                finalized_prompt=record.get("raw_prompt"),
                 parameter=record["parameter"],
                 action=GeneratedFileAction.action(True, False, result),  # only the viewer's own files are listed
                 creator=format_user_employees(result.get("created_by_user")),
@@ -898,7 +884,6 @@ async def get_generation_files(
                 "cost_usd",
                 "cost_idr",
                 "model",
-                "raw_prompt",
                 "finalized_prompt",
                 "parameter",
             )
@@ -1041,7 +1026,7 @@ async def get_favourited_files(
             cost_usd=format_usd(generation.get("cost")),
             cost_idr=format_idr(generation.get("cost"), USD_TO_IDR_RATE),
             model=(generation.get("model_option") or {}).get("name"),
-            **prompt_fields(generation),
+            finalized_prompt=generation.get("raw_prompt"),
             parameter=generation.get("parameter"),
             action=GeneratedFileAction.action(row["created_by"] == user_id, False, row),
             creator=format_user_employees(row.get("created_by_user")),
@@ -1188,7 +1173,6 @@ async def get_generation_references(
                 *_MAIN_FILE_INTERNAL_KEYS,
                 "cost_usd",
                 "cost_idr",
-                "raw_prompt",
                 "finalized_prompt",
             ),
         }
