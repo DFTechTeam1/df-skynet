@@ -65,13 +65,3 @@ def rate_limit(
 ):
     limiter = Limiter(KeyedBucketFactory([Rate(times, Duration.SECOND * seconds)]))
     return RateLimiter(limiter=limiter, message=message, context=context)
-
-
-generation_limiter = rate_limit(10, 60)  # 10 Generation per 1 Minute!
-
-
-async def generation_throttle(request: Request, response: Response):
-    try:
-        await generation_limiter(request, response)
-    except RateLimitedError as e:
-        raise RateLimitedError(message="generation_rate_limit_exceeded") from e

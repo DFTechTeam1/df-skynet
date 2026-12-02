@@ -21,6 +21,7 @@ def validate_total_image_references(
             raise DataValidationError(
                 message="input_references_exceeded",
                 error={"references": ["input_references_exceeded"]},
+                context={"total": len(image_references), "max": input_references_parameter["max"]},
             )
 
     """

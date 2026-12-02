@@ -1,8 +1,8 @@
 class GenerationsMessage:
     def __init__(self) -> None:
         self.message: dict[str, str] = {
-            "generation_rate_limit_exceeded": "Anda terlalu cepat melakukan generate. Silakan tunggu sebentar sebelum mencoba lagi.",
-            "input_references_exceeded": "Kamu menambahkan terlalu banyak referensi untuk model ini.",
+            "generation_rate_limit_exceeded": "Kamu terlalu cepat melakukan generate. Maksimal {times} kali generate setiap {seconds} detik, silakan tunggu sebentar sebelum mencoba lagi.",
+            "input_references_exceeded": "Kamu menambahkan {total} referensi, sedangkan model ini hanya menerima maksimal {max}. Hapus beberapa referensi lalu coba lagi.",
             "input_references_required": "Model ini membutuhkan minimal {min} referensi gambar.",
             "unsupported_generation_parameter": "Parameter ini tidak didukung oleh model yang dipilih.",
             "generation_parameters_invalid": "Beberapa parameter yang kamu kirim tidak didukung oleh model ini.",
@@ -36,7 +36,7 @@ class GenerationsMessage:
             "parameter_invalid": "Nilai '{parameter}' tidak diizinkan untuk model ini. Silakan pilih nilai lain.",
             "parameter_required": "Pengaturan '{parameter}' wajib diisi untuk model ini.",
             "input_references_limit": "Model ini menerima maksimal {max} gambar, termasuk gambar yang diedit, tetapi {total} gambar dipilih.",
-            "reference_check_failed": "Beberapa referensi tidak dapat digunakan. Silakan periksa lalu coba lagi.",
+            "reference_check_failed": "Satu atau lebih gambar atau video yang kamu lampirkan sebagai referensi atau frame tidak dapat digunakan. File mungkin tidak ditemukan atau sudah dihapus, bukan berupa gambar, atau tidak didukung oleh model ini. Hapus atau ganti item yang ditandai error, lalu coba lagi.",
             "video_references_not_allowed": "Video tidak dapat digunakan sebagai referensi saat membuat atau mengedit gambar. Hapus video tersebut atau pilih gambar.",
             "reference_video_not_allowed": "File ini adalah video. Silakan pilih gambar.",
             "reference_upload_not_image": "File unggahan harus berupa gambar.",

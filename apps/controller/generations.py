@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only, selectinload
 
 from apps.controller.core import CoreDependencies
-from apps.dependency.rate_limitter import generation_throttle
+from apps.dependency.rate_limitter import rate_limit
 from error import (
     AuthorizationError,
     BaseError,
@@ -100,16 +100,7 @@ from validations.model import (
 cache_key = CacheKeys()
 IMAGE_GUARDRAIL_TYPES = ("prompt_injection", "nfsw", "image_generation")
 IMAGE_KINDS = (GenerationKinds.image, GenerationKinds.image_edit)  # an upload's "image" type matches too
-# only a video generation's `references` also take videos (never its frames); an upload's "video" type matches too
 VIDEO_REFERENCE_KINDS = (*IMAGE_KINDS, GenerationKinds.video)
-
-
-def _references_error(errors: dict[str, list[str]]) -> DataValidationError:
-    """Says outright that videos are the problem when nothing else is wrong; mixed problems stay generic."""
-    only_videos = all(keys == ["reference_video_not_allowed"] for keys in errors.values())
-    return DataValidationError(
-        message="video_references_not_allowed" if only_videos else "reference_check_failed", error=errors
-    )
 
 
 class GenerationsController(CoreDependencies):
@@ -194,7 +185,13 @@ class GenerationsController(CoreDependencies):
         status_code=status.HTTP_200_OK,
         tags=["Generations"],
         response_model=Response,
-        dependencies=[Depends(generation_throttle)],
+        dependencies=[
+            Depends(
+                rate_limit(
+                    times=10, seconds=60, message="generation_rate_limit_exceeded", context={"times": 10, "seconds": 60}
+                )
+            )
+        ],
     )
     async def generation_with_uid_to_edit_generated_image(
         self, schema: EditImageGenerationPayload, file_uid: UUID = Path(description="File UID.")
@@ -596,7 +593,11 @@ class GenerationsController(CoreDependencies):
                 elif row["kind"] not in IMAGE_KINDS:
                     reference_errors[f"references.{ref.position}"] = [f"reference_{ref.type}_not_image"]
             if reference_errors:
-                raise _references_error(reference_errors)
+                only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                raise DataValidationError(
+                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    error=reference_errors,
+                )
 
             logging.info(f"{log_prefix} parameters and references valid input_images={total_references}")
 
@@ -868,16 +869,18 @@ class GenerationsController(CoreDependencies):
             else:
                 self.db.add(DfEngineGenerationReferences(generation_id=generation.id, result_id=target_file["id"]))
             await self.db.flush()
-            self.db.add_all(
-                [
+            extra_references = [
+                *(
                     DfEngineUploadFileReferences(generation_id=generation.id, file_id=file_id)
                     for file_id in upload_reference_ids
-                ]
-                + [
+                ),
+                *(
                     DfEngineGenerationReferences(generation_id=generation.id, result_id=result_id)
                     for result_id in generated_reference_ids
-                ]
-            )
+                ),
+            ]
+            if extra_references:
+                self.db.add_all(extra_references)
 
             # Record the passed guardrail call, linked to its generation (that's how it reaches the project)
             if validation_fields:
@@ -916,6 +919,18 @@ class GenerationsController(CoreDependencies):
                 columns=(DfEngineGenerations,),
                 filters=(DfEngineGenerations.id == generation.id,),
                 options=(
+                    # created_by / model_id are the FKs the selectinloads below need
+                    load_only(
+                        DfEngineGenerations.uid,  # type: ignore
+                        DfEngineGenerations.kind,  # type: ignore
+                        DfEngineGenerations.status,  # type: ignore
+                        DfEngineGenerations.parameter,  # type: ignore
+                        DfEngineGenerations.created_at,  # type: ignore
+                        DfEngineGenerations.created_by,  # type: ignore
+                        DfEngineGenerations.model_id,  # type: ignore
+                        DfEngineGenerations.enhance_id,  # type: ignore
+                        DfEngineGenerations.finalized_prompt,  # type: ignore
+                    ),
                     selectinload(DfEngineGenerations.created_by_user)  # type: ignore
                     .load_only(Users.image)  # type: ignore
                     .selectinload(Users.employees)  # type: ignore
@@ -970,7 +985,13 @@ class GenerationsController(CoreDependencies):
         status_code=status.HTTP_200_OK,
         tags=["Generations"],
         response_model=Response,
-        dependencies=[Depends(generation_throttle)],
+        dependencies=[
+            Depends(
+                rate_limit(
+                    times=10, seconds=60, message="generation_rate_limit_exceeded", context={"times": 10, "seconds": 60}
+                )
+            )
+        ],
     )
     async def generation_with_uid_to_generate_an_image_or_video(
         self, schema: ImageVideoGenerationPayload, task_uid: UUID = Path(description="Task UID")
@@ -1275,7 +1296,10 @@ class GenerationsController(CoreDependencies):
                 validate_image_generation_parameter(schema.parameter, generation_model["supported_parameters"])
                 input_references = generation_model["supported_parameters"].get("input_references") or {"max": 0}
                 if len(schema.references) > input_references["max"]:
-                    raise DataValidationError(message="input_references_exceeded")
+                    raise DataValidationError(
+                        message="input_references_exceeded",
+                        context={"total": len(schema.references), "max": input_references["max"]},
+                    )
             else:
                 color_frame_type = validate_video_generation_parameter(
                     schema.parameter,
@@ -1342,7 +1366,11 @@ class GenerationsController(CoreDependencies):
                         "reference_video_not_allowed" if video_in_image else f"reference_{ref.type}_not_image"
                     ]
             if reference_errors:
-                raise _references_error(reference_errors)
+                only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                raise DataValidationError(
+                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    error=reference_errors,
+                )
 
             logging.info(f"{log_prefix} parameters, references and frames valid")
 
@@ -1598,14 +1626,16 @@ class GenerationsController(CoreDependencies):
                 raise DataNotFoundError(message="project_task_not_found")
 
             # Link the referenced files. Frame files aren't saved as references.
-            for ref in schema.references:
-                if ref.type == "diva":
-                    continue
-                file_id = reference_rows[ref.type][str(ref.file_uid)]["id"]
-                if ref.type == "upload":
-                    self.db.add(DfEngineUploadFileReferences(generation_id=generation.id, file_id=file_id))
-                else:
-                    self.db.add(DfEngineGenerationReferences(generation_id=generation.id, result_id=file_id))
+            reference_links = [
+                DfEngineUploadFileReferences(generation_id=generation.id, file_id=row_id)
+                if ref.type == "upload"
+                else DfEngineGenerationReferences(generation_id=generation.id, result_id=row_id)
+                for ref in schema.references
+                if ref.type != "diva"
+                for row_id in [reference_rows[ref.type][str(ref.file_uid)]["id"]]
+            ]
+            if reference_links:
+                self.db.add_all(reference_links)
 
             # Record the passed guardrail call, linked to its generation (that's how it reaches the project)
             if validation_fields:
@@ -1686,6 +1716,17 @@ class GenerationsController(CoreDependencies):
                 columns=(DfEngineGenerations,),
                 filters=(DfEngineGenerations.id == generation.id,),
                 options=(
+                    load_only(
+                        DfEngineGenerations.uid,  # type: ignore
+                        DfEngineGenerations.kind,  # type: ignore
+                        DfEngineGenerations.status,  # type: ignore
+                        DfEngineGenerations.parameter,  # type: ignore
+                        DfEngineGenerations.created_at,  # type: ignore
+                        DfEngineGenerations.created_by,  # type: ignore
+                        DfEngineGenerations.model_id,  # type: ignore
+                        DfEngineGenerations.enhance_id,  # type: ignore
+                        DfEngineGenerations.finalized_prompt,  # type: ignore
+                    ),
                     selectinload(DfEngineGenerations.created_by_user)  # type: ignore
                     .load_only(Users.image)  # type: ignore
                     .selectinload(Users.employees)  # type: ignore
@@ -1767,8 +1808,8 @@ class GenerationsController(CoreDependencies):
                         )
                         .selectinload(DfEngineGenerations.model_option)  # type: ignore
                         .load_only(DfEngineModelOptions.name),  # type: ignore
-                        selectinload(DfEngineGenerationResults.generation)
-                        .selectinload(  # type: ignore
+                        selectinload(DfEngineGenerationResults.generation)  # type: ignore
+                        .selectinload(
                             DfEngineGenerations.enhancer  # type: ignore
                         )
                         .load_only(DfEngineGenerations.raw_prompt, DfEngineGenerations.finalized_prompt),  # type: ignore
@@ -1850,8 +1891,8 @@ class GenerationsController(CoreDependencies):
                         )
                         .selectinload(DfEngineGenerations.model_option)  # type: ignore
                         .load_only(DfEngineModelOptions.name),  # type: ignore
-                        selectinload(DfEngineGenerationResults.generation)
-                        .selectinload(  # type: ignore
+                        selectinload(DfEngineGenerationResults.generation)  # type: ignore
+                        .selectinload(
                             DfEngineGenerations.enhancer  # type: ignore
                         )
                         .load_only(DfEngineGenerations.raw_prompt, DfEngineGenerations.finalized_prompt),  # type: ignore

@@ -1,8 +1,8 @@
 class GenerationsMessage:
     def __init__(self) -> None:
         self.message: dict[str, str] = {
-            "generation_rate_limit_exceeded": "You're generating too fast. Please wait a moment before generating again.",
-            "input_references_exceeded": "You've added too many references for this model.",
+            "generation_rate_limit_exceeded": "You're generating too fast. You can generate up to {times} times every {seconds} seconds, so please wait a moment before trying again.",
+            "input_references_exceeded": "You added {total} references, but this model accepts at most {max}. Remove some references and try again.",
             "input_references_required": "This model requires at least {min} reference image(s).",
             "unsupported_generation_parameter": "This parameter isn't supported by the selected model.",
             "generation_parameters_invalid": "Some of the parameters you sent aren't supported by this model.",
@@ -36,7 +36,7 @@ class GenerationsMessage:
             "parameter_invalid": "The value of '{parameter}' isn't allowed for this model. Please choose a different value.",
             "parameter_required": "The '{parameter}' setting is required for this model. Please fill it in.",
             "input_references_limit": "This model accepts up to {max} images, including the one being edited, but {total} were selected.",
-            "reference_check_failed": "Some references can't be used. Please check them and try again.",
+            "reference_check_failed": "One or more of the images or videos you attached as references or frames can't be used. A file may be missing or deleted, may not be an image, or may not be supported by this model. Remove or replace the items marked with an error, then try again.",
             "video_references_not_allowed": "Videos can't be used as references when creating or editing images. Remove the videos or choose images instead.",
             "reference_video_not_allowed": "This is a video. Please choose an image.",
             "reference_upload_not_image": "Uploaded file must be an image.",
@@ -66,7 +66,7 @@ class GenerationsMessage:
             "main_generation_file_not_found": "The main version of this generated file could not be found.",
             "chat_assistant_not_found": "This chat could not be found.",
             "chat_assistant_not_owner": "Only the person who started this chat can access it.",
-            "chat_session_rate_limit_exceeded": "You're creating chat sessions too fast. You can create up to {times} session's every {seconds} second's, so please wait a moment before trying again.",
+            "chat_session_rate_limit_exceeded": "You're creating chat sessions too fast. You can create up to {times} sessions every {seconds} seconds, so please wait a moment before trying again.",
             "chat_session_not_found": "This chat session could not be found.",
             "chat_session_archieve_not_owner": "You cannot archieve another person's chat session.",
             "chat_session_update_not_owner": "You cannot update another person's chat session.",

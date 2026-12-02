@@ -59,12 +59,10 @@ def _reset_rate_limiter():
     the current test instead of accumulating across the whole session.
     """
     from apps.controller.core import CoreDependencies
-    from apps.dependency.rate_limitter import RateLimiter, generation_limiter
+    from apps.dependency.rate_limitter import RateLimiter
     from apps.main import app
 
     CoreDependencies.throttle.dependency.limiter.bucket_factory.buckets.clear()
-    # `generation_throttle` is a function wrapping this shared limiter, so the route scan below misses it
-    generation_limiter.limiter.bucket_factory.buckets.clear()
     # per-route `dependencies=[Depends(rate_limit(n, s))]` limiters (e.g. the 5/min generation create)
     # are separate instances, so clear those too
     for route in app.routes:
@@ -616,7 +614,7 @@ def as_roles(app, user_id):
 async def chat_ctx(db_session, user_id):
     """Menu / project a chat session can hang on. The project is one the chat endpoints already worked for
     (the authenticated user has a finished assistant reply there), so its lead, API key and class are in place;
-    skipped when the DB has no such chat yet."""
+    falls back to a project the chat controller accepts (see below) and any menu when the DB has no such chat yet."""
     from services.mysql.model import (
         DfEngineChatAssistants,
         DfEngineChatSessions,
@@ -647,7 +645,40 @@ async def chat_ctx(db_session, user_id):
         )
     ).first()
     if row is None:
-        pytest.skip("no earlier successful chat of this user to borrow a working project/menu/feature from")
+        # No earlier chat to borrow from (fresh/dev DB): pick a project the chat controller accepts, i.e. it has a
+        # class, is ongoing, has exactly one lead PIC, and that lead has exactly one main API key. Any menu will do.
+        from services.mysql.model import ProjectPersonInCharges
+        from services.mysql.model.projects import PROJECT_STATUS_ONGOING
+
+        single_lead_projects = (
+            select(ProjectPersonInCharges.project_id)  # type: ignore
+            .where(ProjectPersonInCharges.is_lead.is_(True))  # type: ignore
+            .group_by(ProjectPersonInCharges.project_id)  # type: ignore
+            .having(func.count() == 1)
+        )
+        project = (
+            await db_session.execute(
+                select(Projects.id, Projects.project_class_id, Projects.uid)
+                .join(ProjectPersonInCharges, ProjectPersonInCharges.project_id == Projects.id)  # type: ignore
+                .join(DfEngineApiKeys, DfEngineApiKeys.employee_id == ProjectPersonInCharges.pic_id)  # type: ignore
+                .where(
+                    Projects.project_class_id.isnot(None),  # type: ignore
+                    Projects.status == PROJECT_STATUS_ONGOING,  # type: ignore
+                    Projects.id.in_(single_lead_projects),  # type: ignore
+                    ProjectPersonInCharges.is_lead.is_(True),  # type: ignore
+                    DfEngineApiKeys.is_main.is_(True),  # type: ignore
+                )
+                .group_by(Projects.id, Projects.project_class_id, Projects.uid)
+                .having(func.count(DfEngineApiKeys.id) == 1)
+                .limit(1)
+            )
+        ).first()
+        menu = (await db_session.execute(select(DfEngineMenus.id, DfEngineMenus.uid).limit(1))).first()
+        assert project is not None, (
+            "DB has no ongoing project with a class, one lead PIC and that lead's one main API key"
+        )
+        assert menu is not None, "DB has no menu to fixture against"
+        row = (project[0], menu[0], project[1], project[2], menu[1])
     await db_session.commit()
     return SimpleNamespace(
         project_id=row[0],

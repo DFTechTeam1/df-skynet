@@ -278,7 +278,7 @@ class ChatAssistantsController(CoreDependencies):
         dependencies=[
             Depends(
                 rate_limit(
-                    times=5, seconds=60, message="chat_session_rate_limit_exceeded", context={"times": 1, "seconds": 60}
+                    times=5, seconds=60, message="chat_session_rate_limit_exceeded", context={"times": 5, "seconds": 60}
                 )
             )
         ],
