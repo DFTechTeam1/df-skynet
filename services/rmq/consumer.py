@@ -13,7 +13,9 @@ from middlewares.lang import resolve_message
 from schemas.format.openrouter import ChatAssistantResponse, PromptGuardrailResponse, TransferKnowledgeResponse
 from services.chat_transcript import effective_chunk_tokens, estimate_tokens, single_call_limit, split_blocks
 from services.mysql import get_usd_rate, make_session
+from schemas.payload.admin_settings import ChatAssistantSettings
 from services.mysql.model import (
+    DfEngineSettings,
     DfEngineApiKeys,
     DfEngineAttachments,
     DfEngineChatAssistants,
@@ -27,7 +29,8 @@ from services.openrouter import (
     call_chat_assistant,
     call_prompt_guardrail,
 )
-from services.pusher import send_chat_assistant
+from services.pusher import send_chat_assistant, send_max_conversation_reached
+from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.guardrail_validations import GuardrailValidationRepository
 from services.rmq.publisher import FAILED_QUEUE_NAME, QUEUE_NAME, build_message
@@ -109,7 +112,28 @@ async def replay_if_done(payload: dict[str, Any]) -> bool:
         return False
     logging.warning("message %s already handled, skipping", payload["message_id"])
     send_chat_assistant("success" if reply["status_code"] == 200 else "failed", payload["session_uid"], reply["uid"])
+    await notify_if_max_reached(payload)
     return True
+
+
+async def notify_if_max_reached(payload: dict[str, Any]) -> None:
+    """Push `max-conversation-reached` when the session holds `max_chat_messages` messages; push nothing otherwise.
+
+    Counted like the controller does (successful user/assistant rows). Errors are only logged: the reply is already
+    saved and sent, so a retry of the message would repeat paid calls.
+    """
+    try:
+        async with make_session(DB_ASYNC_URL)() as db:
+            setting = await AdminSettingRepository(db).get_setting(
+                filters=(DfEngineSettings.key == "chat_assistant_settings",),  # type: ignore
+                raise_if_null=False,
+            )
+            stats = await ChatAssistantRepository(db).get_session_stats([payload["session_id"]])
+        limit = ChatAssistantSettings(**((setting or {}).get("value") or {})).max_chat_messages
+        if stats.get(payload["session_id"], {}).get("total_messages", 0) >= limit:
+            send_max_conversation_reached(payload["session_uid"])
+    except Exception:
+        logging.exception("max conversation check failed for session_id=%s", payload["session_id"])
 
 
 async def guardrail_done(payload: dict[str, Any]) -> bool:
@@ -489,6 +513,7 @@ async def handle_chat_assistant(payload: dict[str, Any]) -> None:
         chat_uid = chat.uid
 
     send_chat_assistant("success" if ok else "failed", payload["session_uid"], chat_uid)
+    await notify_if_max_reached(payload)
 
 
 async def handle_transfer_knowledge(payload: dict[str, Any]) -> None:
