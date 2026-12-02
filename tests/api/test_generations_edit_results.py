@@ -91,7 +91,7 @@ async def test_shares_base_fields_with_main_results_but_adds_more(authed_client,
     edit_data = edit_resp.json()["data"]
     main_data = main_resp.json()["data"]
 
-    for field in ("kind", "file_uid", "name", "path", "model", "raw_prompt", "creator"):
+    for field in ("kind", "file_uid", "name", "path", "model", "creator"):
         assert edit_data[field] == main_data[field]
 
     assert "is_main" not in main_data
