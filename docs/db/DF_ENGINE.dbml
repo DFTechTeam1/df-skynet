@@ -507,6 +507,20 @@ Table df_engine_elements {
     updated_by bigint
 }
 
+Table df_engine_element_uploads {
+    id bigint [pk, increment]
+    uid char(36) [not null, unique]
+    created_at timestamp [not null, default: `now()`]
+    updated_at timestamp
+    name varchar(255) [not null]
+    path text [not null]
+    md5 varchar(255)
+    size bigint [not null]
+    element_id bigint [not null]
+    created_by bigint
+    updated_by bigint
+}
+
 Table df_engine_attachments {
     id bigint [pk, increment]
     sourceable_id bigint [not null]
@@ -792,3 +806,6 @@ Ref: project_song_lists.id < df_engine_elements.song_id [delete: set null]
 Ref: projects.id < df_engine_elements.project_id
 Ref: users.id < df_engine_elements.created_by
 Ref: users.id < df_engine_elements.updated_by
+Ref: df_engine_elements.id < df_engine_element_uploads.element_id [delete: cascade]
+Ref: users.id < df_engine_element_uploads.created_by
+Ref: users.id < df_engine_element_uploads.updated_by

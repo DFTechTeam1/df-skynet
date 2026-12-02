@@ -51,6 +51,14 @@ class ActionMeta(BaseModel):
     can_delete: bool = Field(default=False)
 
 
+class FileActionMeta(BaseModel):
+    can_use_as_reference: bool = Field(default=True)
+    can_use_as_edit: bool = Field(default=True)
+    can_delete: bool = Field(default=True)
+    can_rename: bool = Field(default=True)
+    can_download: bool = Field(default=True)
+
+
 class GenerationFileAction(ActionMeta):
     # Excluded actions
     can_update: bool = Field(default=True, exclude=True)

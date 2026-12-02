@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
-from sqlmodel import Column, Field, SQLModel
+from sqlmodel import Column, Field, Relationship, SQLModel
 from sqlalchemy import CHAR, DateTime, Enum, ForeignKey, String
 from sqlalchemy.dialects.mysql import BIGINT, LONGTEXT
 from enums.elements import ELEMENT_TYPE_ICON_COLOR, ElementTypes
@@ -34,6 +34,17 @@ class DfEngineElements(SQLModel, table=True):
     )
     updated_by: Optional[int] = Field(
         default=None, sa_column=Column(BIGINT(unsigned=True), ForeignKey("users.id"), nullable=True)
+    )
+
+    created_by_user: Optional["Users"] = Relationship(  # type: ignore
+        sa_relationship_kwargs={"foreign_keys": "[DfEngineElements.created_by]"}
+    )
+    updated_by_user: Optional["Users"] = Relationship(  # type: ignore
+        sa_relationship_kwargs={"foreign_keys": "[DfEngineElements.updated_by]"}
+    )
+
+    uploads: list["DfEngineElementUploads"] = Relationship(  # type: ignore
+        sa_relationship_kwargs={"order_by": "DfEngineElementUploads.id", "passive_deletes": True}
     )
 
     @property

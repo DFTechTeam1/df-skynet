@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.chat_sessions import ChatSessionRepository
 from services.repository.currencies import CurrencyRepository
+from services.repository.elements import ElementRepository
 from services.repository.generation_results import GenerationResultRepository
 from services.repository.generations import GenerationRepository
 from services.repository.guardrail_validations import GuardrailValidationRepository
@@ -60,6 +61,10 @@ class CoreDependencies(ApiController):
     @cached_property
     def chat_session_repo(self) -> ChatSessionRepository:
         return ChatSessionRepository(self.db)
+
+    @cached_property
+    def element_repo(self) -> ElementRepository:
+        return ElementRepository(self.db)
 
     @cached_property
     def generation_repo(self) -> GenerationRepository:

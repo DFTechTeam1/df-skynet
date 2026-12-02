@@ -15,6 +15,7 @@ from apps.controller.admin_settings import SettingController  # noqa
 from apps.controller.files import FilesController  # noqa
 from apps.controller.generations import GenerationsController  # noqa
 from apps.controller.chat_assistants import ChatAssistantsController  # noqa
+from apps.controller.elements import ElementsController  # noqa
 from apps.controller.core import CoreDependencies, PlainDependencies
 from config.openapi import scalar_config
 from error.register import register_exception_handlers

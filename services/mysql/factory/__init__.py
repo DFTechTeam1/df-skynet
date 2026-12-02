@@ -7,6 +7,7 @@ from services.mysql.factory.df_engine_chat_errors import DfEngineChatErrorsFacto
 from services.mysql.factory.df_engine_chat_references import DfEngineChatReferencesFactory
 from services.mysql.factory.df_engine_chat_sessions import DfEngineChatSessionsFactory
 from services.mysql.factory.df_engine_elements import DfEngineElementsFactory
+from services.mysql.factory.df_engine_element_uploads import DfEngineElementUploadsFactory
 from services.mysql.factory.df_engine_feature_prompt_mappings import DfEngineFeaturePromptMappingsFactory
 from services.mysql.factory.df_engine_features import DfEngineFeaturesFactory
 from services.mysql.factory.df_engine_generation_reconciliation_issues import (
@@ -47,6 +48,7 @@ __all__ = [
     "DfEngineChatReferencesFactory",
     "DfEngineChatSessionsFactory",
     "DfEngineElementsFactory",
+    "DfEngineElementUploadsFactory",
     "DfEngineFeaturePromptMappingsFactory",
     "DfEngineFeaturesFactory",
     "DfEngineGenerationReconciliationIssuesFactory",
