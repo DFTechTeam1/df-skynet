@@ -92,7 +92,7 @@ async def test_list_returns_only_failed_uploads_as_flat_variants(list_url, authe
     assert len(mine) == 1
     assert mine[0]["path"] is None
     assert mine[0]["kind"] == "image"
-    assert mine[0]["finalized_prompt"] == failed.raw_prompt and mine[0]["raw_prompt"] is None
+    assert mine[0]["finalized_prompt"] == failed.raw_prompt
     assert "variants" not in mine[0] and "references" not in mine[0]
 
 

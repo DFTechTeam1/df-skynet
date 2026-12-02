@@ -101,12 +101,17 @@ def build_generation_doc(result: DfEngineGenerationResults) -> dict[str, Any]:
         cost_usd=format_usd(generation["cost"]),
         cost_idr=format_idr(generation["cost"], USD_TO_IDR_RATE),
         model=(generation.get("model_option") or {}).get("name"),
-        raw_prompt=(generation["raw_prompt"] or "")[:PROMPT_INDEX_CHARS] or None,
         creator=format_user_employees(row.get("created_by_user")),
         updater=format_user_employees(row.get("updated_by_user")),
         action=None,
     ).model_dump(mode="json", exclude={"variants", "references", *HEAVY_FIELDS})
-    return {**doc, "objectID": row["uid"], "project_uid": (generation.get("project") or {}).get("uid")}
+    # `raw_prompt` is search-only (not a response key): it is what the index matches against, dropped on hydration.
+    return {
+        **doc,
+        "raw_prompt": (generation["raw_prompt"] or "")[:PROMPT_INDEX_CHARS] or None,
+        "objectID": row["uid"],
+        "project_uid": (generation.get("project") or {}).get("uid"),
+    }
 
 
 def build_upload_doc(file: DfEngineUploadFiles) -> dict[str, Any]:

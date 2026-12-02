@@ -43,7 +43,7 @@ from services.dto.asynced.generation_files import (
     overlay_prompts,
 )
 from services.dto.asynced.projects import get_project_task
-from services.dto.format_response import GenerationResultRecord, prompt_fields
+from services.dto.format_response import GenerationResultRecord
 from services.files import has_override
 from services.generations import dispatch_generation
 from services.mysql import get_usd_rate, query
@@ -948,7 +948,7 @@ class GenerationsController(CoreDependencies):
                 status=record["status"],
                 creator=format_user_employees(record.get("created_by_user")),
                 model=(record.get("model_option") or {}).get("name"),
-                **prompt_fields(record),
+                finalized_prompt=record.get("raw_prompt"),
                 parameter=record.get("parameter"),
             ).model_dump(
                 mode="json",
@@ -1743,7 +1743,7 @@ class GenerationsController(CoreDependencies):
                 status=record["status"],
                 creator=format_user_employees(record.get("created_by_user")),
                 model=(record.get("model_option") or {}).get("name"),
-                **prompt_fields(record),
+                finalized_prompt=record.get("raw_prompt"),
                 parameter=record.get("parameter"),
             ).model_dump(
                 mode="json",
@@ -2010,7 +2010,6 @@ class GenerationsController(CoreDependencies):
                 generation.pop("references", None)
                 generation.pop("variants", None)
                 generation.pop("is_main", None)
-                generation.pop("raw_prompt", None)
                 generation.pop("finalized_prompt", None)
                 generation.pop("version", None)
                 generation.pop("parent_id", None)
