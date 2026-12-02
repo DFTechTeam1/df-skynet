@@ -299,15 +299,18 @@ class ChatAssistantsController(CoreDependencies):
         uploaded_files = None
         generated_results = None
         attachment_errors = None
+        chat_assistant_settings = None
         log_prefix = f"[chat-assistant:new] user={self.user['user_id']} project={project_uid} menu={schema.menu_uid}"
 
         try:
             logging.info(f"{log_prefix} creating new chat session")
 
-            # Load admin settings (assistant model, guardrails, global class limits)
+            # Load admin settings (assistant model, guardrails, global class limits, chat limits)
             admin_settings = await self.admin_repo.get_setting(
                 filters=(
-                    DfEngineSettings.key.in_(["assistant_model", "prompt_guardrails", "project_class_limitations"]),  # type: ignore
+                    DfEngineSettings.key.in_(  # type: ignore
+                        ["assistant_model", "prompt_guardrails", "project_class_limitations", "chat_assistant_settings"]
+                    ),
                 ),
                 fetch_one=False,
             )
@@ -318,6 +321,8 @@ class ChatAssistantsController(CoreDependencies):
                     prompt_guardrails = setting["value"]
                 if setting["key"] == "project_class_limitations":
                     global_project_settings = setting["value"]
+                if setting["key"] == "chat_assistant_settings":
+                    chat_assistant_settings = setting["value"]
 
             # Assistant model must be configured
             if not assistant_model:
@@ -665,6 +670,17 @@ class ChatAssistantsController(CoreDependencies):
                 if modalities and "video" not in modalities:
                     logging.warning(f"{log_prefix} assistant model can't read video: modalities={modalities}")
                     raise DataValidationError(message="chat_assistant_video_not_supported")
+
+            # The first message is held to the chat's file limit too (the payload already drops repeated files)
+            max_unique_attachments = ChatAssistantSettings(**(chat_assistant_settings or {})).max_unique_attachments
+            if len(user_attachments) > max_unique_attachments:
+                logging.warning(
+                    f"{log_prefix} attachment limit reached: {len(user_attachments)}/{max_unique_attachments}"
+                )
+                raise DataValidationError(
+                    message="chat_assistant_attachment_limit_reached",
+                    context={"max": max_unique_attachments, "used": 0, "remaining": max_unique_attachments},
+                )
 
             # Insert New Session
             # The title is plain text: file tags are left out of it (unless nothing else is written)
@@ -1080,9 +1096,12 @@ class ChatAssistantsController(CoreDependencies):
                 logging.warning(f"{log_prefix} chat_assistant_settings is not configured in admin settings")
                 raise DataValidationError(message="chat_assistant_settings_not_configured")
 
-            # A chat holds a limited number of messages (the user's and the assistant's, system prompts not counted)
+            # A chat holds a limited number of successful messages (the user's and the assistant's; failed ones and
+            # system prompts are not counted)
             max_chat_messages = chat_assistant_settings["max_chat_messages"]
-            total_messages = sum(1 for row in history_rows if row["role"] in ("user", "assistant"))
+            total_messages = sum(
+                1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
+            )
             if total_messages >= max_chat_messages:
                 logging.warning(f"{log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
@@ -1402,17 +1421,20 @@ class ChatAssistantsController(CoreDependencies):
 
             # A chat may reference a limited number of distinct files; a file used before does not count twice
             sourceable_types = {"upload": DfEngineUploadFiles.__name__, "generated": DfEngineGenerationResults.__name__}
-            chat_files = {
+            used_files = {
                 (ref["attachment"]["sourceable_type"], ref["attachment"]["sourceable_id"])
                 for row in history_rows
                 for ref in row["chat_references"]
             }
-            chat_files |= {(sourceable_types[a["type"]], a["id"]) for a in user_attachments}
+            chat_files = used_files | {(sourceable_types[a["type"]], a["id"]) for a in user_attachments}
             max_unique_attachments = chat_assistant_settings["max_unique_attachments"]
-            if len(chat_files) > max_unique_attachments:
+            # Only new files are limited: a chat already over a lowered limit can still send text or reuse its files
+            if chat_files - used_files and len(chat_files) > max_unique_attachments:
                 logging.warning(f"{log_prefix} attachment limit reached: {len(chat_files)}/{max_unique_attachments}")
+                remaining = max(max_unique_attachments - len(used_files), 0)
                 raise DataValidationError(
-                    message="chat_assistant_attachment_limit_reached", context={"max": max_unique_attachments}
+                    message=f"chat_assistant_attachment_limit_{'reached' if remaining else 'full'}",
+                    context={"max": max_unique_attachments, "used": len(used_files), "remaining": remaining},
                 )
 
             # The conversation so far, rebuilt from the stored rows (before the new rows are added)
@@ -1739,9 +1761,12 @@ class ChatAssistantsController(CoreDependencies):
                 logging.warning(f"{log_prefix} chat_assistant_settings is not configured in admin settings")
                 raise DataValidationError(message="chat_assistant_settings_not_configured")
 
-            # A chat holds a limited number of messages (the user's and the assistant's, system prompts not counted)
+            # A chat holds a limited number of successful messages (the user's and the assistant's; failed ones and
+            # system prompts are not counted)
             max_chat_messages = chat_assistant_settings["max_chat_messages"]
-            total_messages = sum(1 for row in history_rows if row["role"] in ("user", "assistant"))
+            total_messages = sum(
+                1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
+            )
             if total_messages >= max_chat_messages:
                 logging.warning(f"{log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
