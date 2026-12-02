@@ -61,7 +61,7 @@ Enum element_types {
   environment
   character
   object
-  styles
+  style
 }
 
 Enum time_of_days {
@@ -492,6 +492,21 @@ Table df_engine_chat_sessions {
     created_by bigint [not null]
 }
 
+Table df_engine_elements {
+    id bigint [pk, increment]
+    uid char(36) [not null, unique]
+    created_at timestamp [not null, default: `now()`]
+    updated_at timestamp
+    type element_types [not null]
+    name varchar(255) [not null]
+    description longtext
+    task_id bigint
+    song_id bigint
+    project_id bigint [not null]
+    created_by bigint
+    updated_by bigint
+}
+
 Table df_engine_attachments {
     id bigint [pk, increment]
     sourceable_id bigint [not null]
@@ -772,3 +787,8 @@ Ref: df_engine_attachments.id < df_engine_chat_references.attachment_id
 Ref: df_engine_chat_sessions.id < df_engine_chat_assistants.session_id
 Ref: users.id < df_engine_chat_assistants.created_by
 Ref: df_engine_menus.id< df_engine_chat_sessions.menu_id
+Ref: project_tasks.id < df_engine_elements.task_id [delete: set null]
+Ref: project_song_lists.id < df_engine_elements.song_id [delete: set null]
+Ref: projects.id < df_engine_elements.project_id
+Ref: users.id < df_engine_elements.created_by
+Ref: users.id < df_engine_elements.updated_by

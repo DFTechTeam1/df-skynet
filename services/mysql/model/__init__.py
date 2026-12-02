@@ -6,6 +6,7 @@ from services.mysql.model.df_engine_attachments import DfEngineAttachments
 from services.mysql.model.df_engine_chat_errors import DfEngineChatErrors
 from services.mysql.model.df_engine_chat_references import DfEngineChatReferences
 from services.mysql.model.df_engine_chat_sessions import DfEngineChatSessions
+from services.mysql.model.df_engine_elements import DfEngineElements
 from services.mysql.model.df_engine_feature_prompt_mappings import DfEngineFeaturePromptMappings
 from services.mysql.model.df_engine_features import DfEngineFeatures
 from services.mysql.model.df_engine_generation_reconciliation_issues import DfEngineGenerationReconciliationIssues
@@ -59,6 +60,7 @@ __all__ = [
     "DfEngineChatErrors",
     "DfEngineChatReferences",
     "DfEngineChatSessions",
+    "DfEngineElements",
     "DfEngineFeaturePromptMappings",
     "DfEngineFeatures",
     "DfEngineGenerationReconciliationIssues",
