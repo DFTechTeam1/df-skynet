@@ -116,8 +116,8 @@ class ChatAssistantSettings(BaseModel):
         default=500,
         ge=1,
         description=(
-            "Most messages (the user's and the assistant's together, system prompts not counted) "
-            "one chat may hold. Once reached, the user can't add to it and starts a new chat with "
+            "Most successful messages (the user's and the assistant's together; failed messages and system "
+            "prompts not counted) one chat may hold. Once reached, the user can't add to it and starts a new chat with "
             "'transfer knowledge'."
         ),
     )

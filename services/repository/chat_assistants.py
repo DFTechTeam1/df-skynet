@@ -1,5 +1,5 @@
 from typing import Any, Optional
-from sqlalchemy import case, distinct, func
+from sqlalchemy import and_, case, distinct, func
 from services.mysql.model import DfEngineAttachments, DfEngineChatAssistants, DfEngineChatReferences
 from services.repository.base import BaseRepository
 
@@ -41,7 +41,12 @@ class ChatAssistantRepository(BaseRepository):
     async def get_session_stats(self, session_ids: list[int]) -> dict[int, dict[str, int]]:
         if not session_ids:
             return {}
-        message_id = case((DfEngineChatAssistants.role.in_(["user", "assistant"]), DfEngineChatAssistants.id))  # type: ignore
+
+        is_counted = and_(
+            DfEngineChatAssistants.role.in_(["user", "assistant"]),  # type: ignore
+            func.coalesce(DfEngineChatAssistants.status_code, 200) == 200,
+        )
+        message_id = case((is_counted, DfEngineChatAssistants.id))
         file_key = func.concat(DfEngineAttachments.sourceable_type, ":", DfEngineAttachments.sourceable_id)
         rows = await self.get_chat_assistant(
             columns=(

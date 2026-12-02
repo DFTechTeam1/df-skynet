@@ -149,7 +149,7 @@ async def call_prompt_guardrail(
             status_code=status.HTTP_502_BAD_GATEWAY,
             message="prompt_guardrail_provider_error",
             error={"upstream_status": exc.response.status_code},
-            context={"model": model, "payload": payload, "upstream_body": exc.response.text[:2000]},
+            context={"model": model, "payload": payload, "upstream_body": exc.response.text},
         ) from exc
     except HTTPError as exc:
         logging.error("prompt guardrail unreachable: %r", exc)

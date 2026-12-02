@@ -226,7 +226,7 @@ async def run_guardrail(payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     except ServiceError as exc:
         ctx = exc.context or {}
         passed = False
-        fields["message"] = resolve_message(exc.message, payload["lang"])
+        fields["message"] = openrouter_error(ctx.get("upstream_body")) or resolve_message(exc.message, payload["lang"])
         fields["payload"] = ctx.get("payload") or {}
         fields["response"] = {"error": exc.error, "upstream_body": ctx.get("upstream_body")}
         fields["status_code"] = (exc.error or {}).get("upstream_status", exc.status_code)
@@ -360,8 +360,21 @@ async def handle_guardrail_validation(payload: dict[str, Any]) -> None:
     await handle_chat_assistant(payload)
 
 
+def provider_detail(raw: Any) -> str:
+    """The reason inside `error.metadata.raw`: its JSON `message` / `error.message`, else the text itself."""
+    if not isinstance(raw, str):
+        return ""
+    try:
+        data = json.loads(raw)
+        detail = (data.get("error") or data)["message"]
+    except (ValueError, AttributeError, KeyError, TypeError):
+        detail = raw
+    return detail.strip() if isinstance(detail, str) else raw.strip()
+
+
 def openrouter_error(body: Any) -> str | None:
-    """`error.message` of an OpenRouter response body (dict or raw JSON text), or None when it is missing or blank."""
+    """`error.message` of an OpenRouter response body (dict or raw JSON text), followed by the upstream provider's own
+    reason when there is one. None when both are missing or blank."""
     if isinstance(body, str):
         try:
             body = json.loads(body)
@@ -371,7 +384,10 @@ def openrouter_error(body: Any) -> str | None:
         return None
     error = body.get("error") or ((body.get("choices") or [{}])[0] or {}).get("error")
     message = error.get("message") if isinstance(error, dict) else None
-    return (message.strip() or None) if isinstance(message, str) else None
+    metadata = error.get("metadata") if isinstance(error, dict) else None
+    detail = provider_detail(metadata.get("raw")) if isinstance(metadata, dict) else ""
+    parts = [message.strip() if isinstance(message, str) else "", detail]
+    return ": ".join(p for p in parts if p) or None
 
 
 async def handle_chat_assistant(payload: dict[str, Any]) -> None:
