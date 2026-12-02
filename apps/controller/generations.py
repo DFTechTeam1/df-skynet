@@ -624,11 +624,16 @@ class GenerationsController(CoreDependencies):
                 raise DataNotFoundError(message="project_task_not_found")
 
             """Insert reference records using data already fetched via get_uploaded_files/get_generation_files"""
-            for file in uploaded_files:
-                self.db.add(DfEngineUploadFileReferences(generation_id=generation.id, file_id=file["id"]))
-            for file in generated_files:
-                self.db.add(DfEngineGenerationReferences(generation_id=generation.id, result_id=file["id"]))
-            await self.db.flush()
+            reference_links = [
+                *(DfEngineUploadFileReferences(generation_id=generation.id, file_id=f["id"]) for f in uploaded_files),
+                *(
+                    DfEngineGenerationReferences(generation_id=generation.id, result_id=f["id"])
+                    for f in generated_files
+                ),
+            ]
+            if reference_links:
+                self.db.add_all(reference_links)
+                await self.db.flush()
 
             validate_image_model_parameter(schema.parameter, generation_model)
             if schema.parameter.get("n", 1) != 1:
@@ -665,6 +670,16 @@ class GenerationsController(CoreDependencies):
                     db=self.db,
                     table=DfEngineGenerations,
                     options=(
+                        load_only(
+                            DfEngineGenerations.uid,  # type: ignore
+                            DfEngineGenerations.kind,  # type: ignore
+                            DfEngineGenerations.status,  # type: ignore
+                            DfEngineGenerations.prompt,  # type: ignore
+                            DfEngineGenerations.parameter,  # type: ignore
+                            DfEngineGenerations.created_at,  # type: ignore
+                            DfEngineGenerations.created_by,  # type: ignore
+                            DfEngineGenerations.model_id,  # type: ignore
+                        ),
                         selectinload(DfEngineGenerations.created_by_user)  # type: ignore
                         .load_only(Users.image)  # type: ignore
                         .selectinload(Users.employees)  # type: ignore
@@ -850,11 +865,16 @@ class GenerationsController(CoreDependencies):
                 raise DataNotFoundError(message="project_task_not_found")
 
             """Insert reference records using data already fetched via get_uploaded_files/get_generation_files"""
-            for file in uploaded_files:
-                self.db.add(DfEngineUploadFileReferences(generation_id=generation.id, file_id=file["id"]))
-            for file in generated_files:
-                self.db.add(DfEngineGenerationReferences(generation_id=generation.id, result_id=file["id"]))
-            await self.db.flush()
+            reference_links = [
+                *(DfEngineUploadFileReferences(generation_id=generation.id, file_id=f["id"]) for f in uploaded_files),
+                *(
+                    DfEngineGenerationReferences(generation_id=generation.id, result_id=f["id"])
+                    for f in generated_files
+                ),
+            ]
+            if reference_links:
+                self.db.add_all(reference_links)
+                await self.db.flush()
 
             match schema.type:
                 case "image":
@@ -964,6 +984,16 @@ class GenerationsController(CoreDependencies):
                     db=self.db,
                     table=DfEngineGenerations,
                     options=(
+                        load_only(
+                            DfEngineGenerations.uid,  # type: ignore
+                            DfEngineGenerations.kind,  # type: ignore
+                            DfEngineGenerations.status,  # type: ignore
+                            DfEngineGenerations.prompt,  # type: ignore
+                            DfEngineGenerations.parameter,  # type: ignore
+                            DfEngineGenerations.created_at,  # type: ignore
+                            DfEngineGenerations.created_by,  # type: ignore
+                            DfEngineGenerations.model_id,  # type: ignore
+                        ),
                         selectinload(DfEngineGenerations.created_by_user)  # type: ignore
                         .load_only(Users.image)  # type: ignore
                         .selectinload(Users.employees)  # type: ignore
