@@ -18,7 +18,7 @@ from schemas.payload.chat_assistants import ContinueSessionPayload, CreateNewSes
 from middlewares.lang import current_lang
 from services.pusher import send_chat_insertion
 from services.rmq.publisher import publish_message
-from services.openrouter import CHAT_ASSISTANT_INSTRUCTION, GUARDRAIL_INSTRUCTION, generate_prompt_instruction
+from services.openrouter import CHAT_ASSISTANT_INSTRUCTION, GENERATE_PROMPT_INSTRUCTION, GUARDRAIL_INSTRUCTION
 from schemas.response import PaginationResponse, Response
 from schemas.format.chat_assistants import (
     ChatAttachment,
@@ -1565,11 +1565,7 @@ class ChatAssistantsController(CoreDependencies):
                 *[m for m in history if m["role"] != "system"],
                 user_message,
                 *(
-                    [
-                        Message.build(
-                            "user", generate_prompt_instruction([a["uid"] for a in all_attachments.values()])
-                        ).to_payload()
-                    ]
+                    [Message.build("user", GENERATE_PROMPT_INSTRUCTION.strip()).to_payload()]
                     if schema.generate_prompt
                     else []
                 ),

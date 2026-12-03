@@ -1,7 +1,7 @@
 import pytest
 from sqlalchemy import select
 from services.mysql.model import DfEngineChatAssistants
-from services.openrouter import GENERATE_PROMPT_INSTRUCTION, generate_prompt_instruction
+from services.openrouter import GENERATE_PROMPT_INSTRUCTION
 from tests.helpers import attach_upload, feature_prompts, make_chat_session
 from middlewares.lang import resolve_message
 from schemas.payload.feature_management import FeatureTypes
@@ -65,9 +65,7 @@ async def test_yes_stores_guidelines_and_the_user_bubble_and_publishes(
     assert {a["uid"] for a in message["all_attachments"]} == {file.uid}
     *_, yes_turn, instruction = message["content"]
     assert yes_turn["role"] == "user" and yes_turn["content"][0]["text"] == "Yes, write it"
-    assert instruction["role"] == "user" and instruction["content"][0]["text"] == generate_prompt_instruction(
-        [file.uid]
-    )
+    assert instruction["role"] == "user" and instruction["content"][0]["text"] == GENERATE_PROMPT_INSTRUCTION.strip()
     sent_system = [m["content"][0]["text"] for m in message["content"] if m["role"] == "system"]
     assert sent_system[len(sent_system) - len(guidelines) :] == guidelines
 
