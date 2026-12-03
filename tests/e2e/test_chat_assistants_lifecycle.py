@@ -76,6 +76,7 @@ async def test_generate_prompt_journey(
     pushes = []
     monkeypatch.setattr(consumer, "call_chat_assistant", call_chat_assistant)
     monkeypatch.setattr(consumer, "send_chat_assistant", lambda *args: pushes.append(args))
+    monkeypatch.setattr(consumer, "send_chat_insertion", lambda *args: None)
     await consumer.handle_chat_assistant(chat_calls.published[0])
     assert pushes[0][0] == "success"
 
