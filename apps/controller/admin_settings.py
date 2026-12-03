@@ -36,7 +36,7 @@ from services.redis import get_json, set_json, delete_pattern
 SETTING_CODE = "admin_setting"
 
 
-class SettingController(CoreDependencies):
+class AdminSettingsController(CoreDependencies):
     @controller.get(
         "/setting/logs",
         summary="Get settings logs.",

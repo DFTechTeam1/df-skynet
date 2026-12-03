@@ -30,7 +30,7 @@ from services.mysql.model import (
 from utils.formatter import format_date, format_datetime
 
 
-class ModelManagementController(CoreDependencies):
+class ModelOptionsController(CoreDependencies):
     @controller.get(
         "/models/{model_uid}",
         summary="Get models detail.",

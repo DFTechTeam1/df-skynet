@@ -25,7 +25,7 @@ from utils.serializer import serialize
 feature_management_service = FeatureManagementService()
 
 
-class FeatureManagementController(CoreDependencies):
+class FeaturesController(CoreDependencies):
     @controller.get(
         "/feature-management/types",
         summary="List feature types.",

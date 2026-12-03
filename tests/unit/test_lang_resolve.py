@@ -1,3 +1,5 @@
+import ast
+from pathlib import Path
 import pytest
 from middlewares.lang import MESSAGES, resolve_message
 
@@ -32,3 +34,25 @@ def test_default_language_is_english():
     """Omitting the language argument defaults to English."""
     key = next(iter(MESSAGES["en"]))
     assert resolve_message(key) == MESSAGES["en"][key]
+
+
+def _keys_by_module(lang: str) -> list[str]:
+    folder = Path(__file__).parents[2] / "middlewares" / "lang" / lang
+    return [
+        key.value
+        for path in folder.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Dict)
+        for key in node.keys
+    ]
+
+
+@pytest.mark.parametrize("lang", ["en", "id"])
+def test_no_key_is_defined_twice(lang):
+    """A key in two modules would silently keep only the last text; every module must be loaded too."""
+    keys = _keys_by_module(lang)
+    assert sorted(keys) == sorted(MESSAGES[lang])
+
+
+def test_both_languages_have_the_same_keys():
+    assert set(MESSAGES["en"]) == set(MESSAGES["id"])

@@ -20,7 +20,7 @@ from services.prompt_template import PromptTemplateService
 prompt_template_service = PromptTemplateService()
 
 
-class PromptTemplateController(CoreDependencies):
+class PromptTemplatesController(CoreDependencies):
     @controller.get(
         "/prompt-management/{uid}",
         summary="Detail of a prompt template.",

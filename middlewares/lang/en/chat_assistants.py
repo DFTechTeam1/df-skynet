@@ -1,0 +1,25 @@
+class ChatAssistantsMessage:
+    def __init__(self) -> None:
+        self.message: dict[str, str] = {
+            "chat_queue_unavailable": "We couldn't queue your message right now. Please try again in a moment.",
+            "chat_assistant_not_found": "This chat could not be found.",
+            "chat_assistant_not_owner": "Only the person who started this chat can access it.",
+            "chat_session_rate_limit_exceeded": "You're creating chat sessions too fast. You can create up to {times} sessions every {seconds} seconds, so please wait a moment before trying again.",
+            "chat_session_not_found": "This chat session could not be found.",
+            "chat_session_archieve_not_owner": "You cannot archieve another person's chat session.",
+            "chat_session_update_not_owner": "You cannot update another person's chat session.",
+            "chat_assistant_archived": "This chat is archived. Unarchive it first to continue the conversation.",
+            "chat_assistant_limit_reached": "This chat is full: it has reached the limit of {max} successful messages, counting both your messages and the assistant's replies. Failed messages and their error replies don't count. You can't send or resend messages in this chat anymore. To continue, start a new chat.",
+            "chat_assistant_settings_not_configured": "The chat assistant limits are not configured. Please contact an administrator.",
+            "chat_assistant_transfer_failed": "The earlier chat is too long to summarise right now. Please start a new chat.",
+            "chat_assistant_nothing_to_transfer": "There is nothing to transfer yet. This chat has no answered messages.",
+            "chat_assistant_not_resendable": "This message can't be resent. Only your own message that was blocked or got no answer can be resent.",
+            "chat_assistant_not_generatable": "This generate option is no longer active. Check the latest message: use its generate button if it has one, or keep chatting until the assistant offers to write the prompt again.",
+            "chat_assistant_confirm_generate_prompt": "The conversation already gives me enough context to write the prompt. Do you want me to write it now?",
+            "chat_assistant_attachment_limit_reached": "This chat is limited to {max} different file(s) and has already sent {used}. You can add only {remaining} more new file(s). Remove the extra new files, then send again. Reusing files already sent in this chat doesn't count toward the limit.",
+            "chat_assistant_attachment_limit_full": "This chat is limited to {max} different file(s) and has already sent {used}, so you can't add any new files. Use only files already sent in this chat, or start a new chat to add new ones.",
+            "chat_assistant_video_not_supported": "The assistant model can't read video. Remove the video, or ask an administrator to choose a model that supports video input.",
+            "chat_assistant_feature_not_configured": "The chat assistant hasn't been set up yet. Please ask an administrator to activate the chat assistant feature.",
+            "enhance_prompt_feature_not_configured": "Prompt generation hasn't been set up yet. Please ask an administrator to activate the enhance prompt feature.",
+            "chat_assistant_failed": "Sorry, the assistant couldn't reply to this message. Please try sending it again. If this keeps happening, start a new chat or contact your admin.",
+        }

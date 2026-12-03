@@ -493,7 +493,7 @@ class _FakeOpenRouterResponse:
 
 class _FakeOpenRouterCaller:
     """Drop-in replacement for `services.api_caller.APICaller` scoped to
-    `apps.controller.api_key_management` only — fabricates OpenRouter
+    `apps.controller.api_keys` only — fabricates OpenRouter
     responses instead of making a real HTTP call, so tests never touch a
     real OpenRouter account. POST /keys returns a fresh, unique key/hash
     pair each call; PATCH/DELETE return an empty 200 (matching a real
@@ -529,11 +529,11 @@ class _FakeOpenRouterCaller:
 @pytest.fixture
 def mock_openrouter(monkeypatch):
     """Bypasses every real OpenRouter call made through
-    `apps.controller.api_key_management.call_openrouter` — the controller
+    `apps.controller.api_keys.call_openrouter` — the controller
     module's own `APICaller` reference is replaced, so this has no effect on
     `client`/`authed_client` (which hold their own `services.api_caller.APICaller`
     reference for talking to this app itself)."""
-    monkeypatch.setattr("apps.controller.api_key_management.APICaller", _FakeOpenRouterCaller)
+    monkeypatch.setattr("apps.controller.api_keys.APICaller", _FakeOpenRouterCaller)
 
 
 class _FakeModelSyncResponse:
@@ -554,7 +554,7 @@ class _FakeModelSyncResponse:
 
 class _FakeModelSyncCaller:
     """Drop-in replacement for `APICaller` scoped to
-    `apps.controller.model_management`. `GET` returns a 200 `{"data": [...]}`
+    `apps.controller.model_options`. `GET` returns a 200 `{"data": [...]}`
     for any path a test configured via `mock_model_sync.set(path, items)`;
     an unconfigured path returns a 5xx so the endpoint's `is_error` guard
     skips that usage type instead of treating it as "OpenRouter returned zero
@@ -592,7 +592,7 @@ def mock_model_sync(monkeypatch):
     and `/images/models`. See `_FakeModelSyncCaller` for why unconfigured
     paths fail safe rather than default to an empty model list."""
     _FakeModelSyncCaller.responses = {}
-    monkeypatch.setattr("apps.controller.model_management.APICaller", _FakeModelSyncCaller)
+    monkeypatch.setattr("apps.controller.model_options.APICaller", _FakeModelSyncCaller)
     return SimpleNamespace(set=lambda path, items: _FakeModelSyncCaller.responses.__setitem__(path, items))
 
 
