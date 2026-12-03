@@ -70,6 +70,7 @@ def run(monkeypatch):
     monkeypatch.setattr(consumer, "replay_if_done", not_replayed)
     monkeypatch.setattr(consumer, "make_session", lambda url: db)
     monkeypatch.setattr(consumer, "send_chat_assistant", lambda *args: pushes.append(args))
+    monkeypatch.setattr(consumer, "send_chat_insertion", lambda *args: None)
 
     async def no_max_check(payload):
         """The max-messages check runs its own queries on the fake db; these tests count the handler's statements."""
@@ -323,3 +324,13 @@ def test_the_prompt_instruction_requires_every_tag():
     assert instruction.startswith(GENERATE_PROMPT_INSTRUCTION.strip())
     assert "<refer to u1>\n<refer to u2>\n<refer to u3>" in instruction
     assert generate_prompt_instruction([]) == GENERATE_PROMPT_INSTRUCTION.strip()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_message_is_announced_again_so_the_client_reloads_it(run, monkeypatch):
+    insertions = []
+    monkeypatch.setattr(consumer, "send_chat_insertion", lambda *args: insertions.append(args))
+    await run(_reply(), chat_uid="c-uid")
+    assert insertions == []
+    await run("not json at all", chat_uid="c-uid")
+    assert insertions == [("success", "s-uid", "c-uid")]
