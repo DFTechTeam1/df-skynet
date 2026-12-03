@@ -158,7 +158,7 @@ class ChatAssistantResponse(StructuredResponse):
         description=(
             "Default false. Set true ONLY when the last user message confirms they want the generation prompt written now "
             "AND this reply contains the final generation prompt in a fenced block. "
-            "The prompt must use the WHOLE conversation context: every earlier request, referenced attachment, stated preference, "
+            "The prompt must use the WHOLE conversation context: every earlier request, the attachments the user still wants used, stated preference, "
             "previous prompt draft and the user's corrections. When the user adjusts a previous prompt (e.g. 'make it warmer'), "
             "set will_generate_prompt true again once the change is clear; once confirmed, write the full updated prompt and set true. Set false for everything else: greetings, questions, image analysis, "
             "opinions, and replies that only ask the user for missing information."

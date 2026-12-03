@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 import pytest
 from services.mysql.model import DfEngineAttachments, DfEngineChatAssistants, DfEngineChatReferences
-from services.openrouter import GENERATE_PROMPT_INSTRUCTION, generate_prompt_instruction
+from services.openrouter import GENERATE_PROMPT_INSTRUCTION
 from services.rmq import consumer
 
 
@@ -133,15 +133,18 @@ async def test_a_prompt_written_without_a_yes_becomes_the_question(run):
 
 
 @pytest.mark.asyncio
-async def test_a_written_prompt_keeps_every_file(run):
+async def test_a_written_prompt_keeps_only_the_files_it_uses(run):
     files = [
         {"uid": "u7", "id": 7, "sourceable_type": "DfEngineUploadFiles"},
         {"uid": "u8", "id": 8, "sourceable_type": "DfEngineUploadFiles"},
     ]
-    out = await run(_reply(has_generation_prompt=True), generate_prompt=True, all_attachments=files)
+    out = await run(
+        _reply(has_generation_prompt=True, content="as in <refer to u8>"), generate_prompt=True, all_attachments=files
+    )
     assert len(out.db.statements) == 1  # only the flag clearing
-    assert [type(r) for r in out.db.added].count(DfEngineChatReferences) == 2
-    assert [type(r) for r in out.db.added].count(DfEngineAttachments) == 2
+    assert out.reply.content == "as in <refer to u8>"
+    assert [type(r) for r in out.db.added].count(DfEngineChatReferences) == 1
+    assert [type(r) for r in out.db.added].count(DfEngineAttachments) == 1
 
 
 @pytest.mark.asyncio
@@ -172,14 +175,14 @@ async def test_a_failed_yes_marks_the_user_bubble_failed_and_stores_the_error_re
 
 @pytest.mark.asyncio
 async def test_a_reply_with_files_always_names_them_in_its_text(run):
-    """The model forgot the tags: they are appended, once per file, for a written prompt (every chat file)."""
+    """The model forgot the tags: they are appended, once per file, inside a written prompt's block."""
     files = [
         {"uid": "u7", "id": 7, "sourceable_type": "DfEngineUploadFiles"},
         {"uid": "u8", "id": 8, "sourceable_type": "DfEngineUploadFiles"},
         {"uid": "u7", "id": 7, "sourceable_type": "DfEngineUploadFiles"},
     ]
     out = await run(
-        _reply(has_generation_prompt=True, content="```\nSCENE\n```"), generate_prompt=True, all_attachments=files
+        _reply(has_generation_prompt=True, content="```\nSCENE\n```"), generate_prompt=True, attachments=files
     )
     assert out.reply.content == "```\nSCENE\n<refer to u7> <refer to u8>\n```"
 
@@ -289,6 +292,11 @@ def test_with_reference_tags(content, in_prompt, expected):
     assert consumer.with_reference_tags(content, THREE, in_prompt=in_prompt) == expected
 
 
+def test_a_tag_outside_the_prompt_block_does_not_count():
+    out = consumer.with_reference_tags("uses <refer to u1>\n```\nSCENE\n```", THREE[:1], in_prompt=True)
+    assert out == "uses <refer to u1>\n```\nSCENE\n<refer to u1>\n```"
+
+
 def _listed(*uids):
     return [{"uid": uid, "source": "upload", "url": "https://x/a.png"} for uid in uids]
 
@@ -319,11 +327,8 @@ async def test_a_normal_message_never_touches_the_waiting_flags(run):
     assert out.db.statements == []
 
 
-def test_the_prompt_instruction_requires_every_tag():
-    instruction = generate_prompt_instruction(["u1", "u2", "u3"])
-    assert instruction.startswith(GENERATE_PROMPT_INSTRUCTION.strip())
-    assert "<refer to u1>\n<refer to u2>\n<refer to u3>" in instruction
-    assert generate_prompt_instruction([]) == GENERATE_PROMPT_INSTRUCTION.strip()
+def test_a_written_prompt_is_not_forced_to_use_every_file():
+    assert "use only the files I asked" in GENERATE_PROMPT_INSTRUCTION
 
 
 @pytest.mark.asyncio
