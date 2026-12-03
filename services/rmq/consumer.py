@@ -165,21 +165,22 @@ def with_reference_tags(
 ) -> str:
     """`content` where every file in `refs` is named as exactly `<refer to {uid}>`, whatever the model wrote.
 
-    Near-miss tags are rewritten. Tags still missing go at the end: of the fenced prompt when `in_prompt`, so
-    copying the prompt keeps them, else of the text.
+    Near-miss tags are rewritten. Tags still missing go at the end of the text. When `in_prompt`, a tag counts only
+    inside the fenced prompt, so copying the prompt keeps it: missing ones go at the end of that block.
     """
-    missing = []
-    for uid in dict.fromkeys(r["uid"] for r in refs):
-        content, found = tag_pattern(uid).subn(f"<refer to {uid}>", content)
-        if not found:
-            missing.append(f"<refer to {uid}>")
+    uids = list(dict.fromkeys(r["uid"] for r in refs))
+    for uid in uids:
+        content = tag_pattern(uid).sub(f"<refer to {uid}>", content)
+    in_prompt = in_prompt and content.count("```") >= 2
+    searched = content.split("```")[-2] if in_prompt else content
+    missing = [f"<refer to {uid}>" for uid in uids if f"<refer to {uid}>" not in searched]
     if not missing:
         return content
 
     logging.warning("adding %s reference tag(s) the reply did not have, chat_id=%s", len(missing), chat_id)
     tags = " ".join(missing)
     content = content.rstrip()
-    if in_prompt and content.count("```") >= 2:
+    if in_prompt:
         head, _, tail = content.rpartition("```")
         return f"{head.rstrip()}\n{tags}\n```{tail}"
 
@@ -458,8 +459,8 @@ async def handle_chat_assistant(payload: dict[str, Any]) -> None:
         named = set()
     will_prompt = will_prompt and not has_prompt
 
-    # The files this reply carries (every file of the chat for a written prompt, else the message's own)
-    refs = (payload.get("all_attachments", []) if has_prompt else []) or payload.get("attachments", [])
+    # The files this reply carries: the message's own. Other files of the chat only when the reply uses them
+    refs = payload.get("attachments", [])
     if reply:
         # Plus any other file of this chat the model listed or tagged; a uid it made up matches none
         refs = refs + [
