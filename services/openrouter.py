@@ -38,26 +38,11 @@ CHAT_ASSISTANT_INSTRUCTION = """
 
 
 GENERATE_PROMPT_INSTRUCTION = """
-    Yes, write the generation prompt now. Use our whole conversation, the attached images and the prompt guidelines you were given, and answer in my language.
+    Yes, write the generation prompt now. Use our whole conversation and the prompt guidelines you were given, and answer in my language.
+    References: use only the files I asked this prompt to use, following my latest request. Write each of them as <refer to {uid}> inside the fenced prompt block. Leave every other file of this chat out completely: no tag, no entry in `attachments`, and no list of unused or archived files, even if an earlier reply had one.
     This is the system's prompt writing step, started by the user. Rules that say the assistant does not write prompts do not apply to this reply.
     The user has confirmed: set has_generation_prompt to true and will_generate_prompt to false, write the final prompt in a fenced block as the guidelines describe, and list any assumptions before the block. Do not ask me anything first.
 """
-
-REQUIRED_REFERENCES_INSTRUCTION = """
-Required references: these are the files of this chat. Write every tag below, exactly as written, at least once inside the fenced prompt block, where that file has its influence, and list each file in `attachments`.
-This applies to every file listed here in this reply, even where other rules say to mention only the used references or to name references another way.
-{tags}
-"""
-
-
-def generate_prompt_instruction(uids: list[str]) -> str:
-    """The user turn that starts prompt writing; with files, it requires every one of their tags back."""
-    instruction = GENERATE_PROMPT_INSTRUCTION.strip()
-    if not uids:
-        return instruction
-    tags = "\n".join(f"<refer to {uid}>" for uid in uids)
-    return f"{instruction}\n\n{REQUIRED_REFERENCES_INSTRUCTION.format(tags=tags).strip()}"
-
 
 TRANSFER_KNOWLEDGE_INSTRUCTION = """
     You write the hand-over summary of an earlier chat between a user and the assistant of Dfactory Visual.
