@@ -29,7 +29,7 @@ from services.openrouter import (
     call_chat_assistant,
     call_prompt_guardrail,
 )
-from services.pusher import send_chat_assistant, send_max_conversation_reached
+from services.pusher import send_chat_assistant, send_chat_insertion, send_max_conversation_reached
 from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.guardrail_validations import GuardrailValidationRepository
@@ -378,6 +378,7 @@ async def handle_guardrail_validation(payload: dict[str, Any]) -> None:
         refusal_uid = refusal.uid if refusal else None
 
     if refusal_uid:
+        send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
         send_chat_assistant("failed", payload["session_uid"], refusal_uid)
         return
 
@@ -512,6 +513,8 @@ async def handle_chat_assistant(payload: dict[str, Any]) -> None:
         await db.commit()
         chat_uid = chat.uid
 
+    if not ok:
+        send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
     send_chat_assistant("success" if ok else "failed", payload["session_uid"], chat_uid)
     await notify_if_max_reached(payload)
 

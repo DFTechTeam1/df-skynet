@@ -789,6 +789,7 @@ class ChatAssistantsController(CoreDependencies):
                 "session_id": new_session.id,
                 "session_uid": session_uid,
                 "chat_id": user_chat.id,
+                "chat_uid": user_chat.uid,
                 "attachments": [
                     {
                         "uid": a["uid"],
@@ -1587,6 +1588,7 @@ class ChatAssistantsController(CoreDependencies):
                 "session_id": session["id"],
                 "session_uid": str(session_uid),
                 "chat_id": user_chat.id,
+                "chat_uid": user_chat.uid,
                 "generate_prompt": schema.generate_prompt,
                 "attachments": [
                     {"uid": a["uid"], "id": a["id"], "sourceable_type": sourceable_types[a["type"]]}
@@ -2125,6 +2127,7 @@ class ChatAssistantsController(CoreDependencies):
                 "session_id": session["id"],
                 "session_uid": str(session_uid),
                 "chat_id": user_chat.id,
+                "chat_uid": user_chat.uid,
                 "attachments": [
                     {
                         "uid": ((ref["attachment"]["upload_file"] or ref["attachment"]["generation_result"])["uid"]),
