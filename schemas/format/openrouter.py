@@ -105,7 +105,9 @@ class ChatAssistantResponse(StructuredResponse):
         ...,
         description=(
             "The full reply shown to the user, written in Markdown with these fixed rules. "
-            "LANGUAGE: reply in the same language the user wrote in. "
+            "LANGUAGE, first rule that applies: (1) the output language the user asked for, which stays until they ask for another; "
+            "(2) else the language of the user's latest own message; (3) else, when that cannot be told, English. "
+            "This covers the text outside the fenced block and overrides any other language rule. "
             "PARAGRAPHS: separate paragraphs with a blank line (\\n\\n). Never merge sentences from different paragraphs or list items onto one line. "
             "LISTS: each list item on its own line. Use '1. ' for steps or questions the user must answer, '- ' for unordered points. Put \\n between items and \\n\\n before and after the list. "
             "EMPHASIS: use **bold** only for key terms or labels (e.g. **Surface:**). No italics, no headings (#), no tables, no HTML tags. "
