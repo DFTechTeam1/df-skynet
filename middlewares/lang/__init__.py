@@ -1,43 +1,35 @@
 from contextvars import ContextVar
-from middlewares.lang.en.auth import AuthMessage as _EnAuth
-from middlewares.lang.en.common import CommonMessage as _EnCommon
+from middlewares.lang.en.admin_settings import AdminSettingsMessage as _EnAdminSettings
+from middlewares.lang.en.api_keys import ApiKeysMessage as _EnApiKeys
+from middlewares.lang.en.authentications import AuthenticationsMessage as _EnAuthentications
+from middlewares.lang.en.chat_assistants import ChatAssistantsMessage as _EnChatAssistants
 from middlewares.lang.en.employees import EmployeesMessage as _EnEmployees
-from middlewares.lang.en.equipment import EquipmentMessage as _EnEquipment
+from middlewares.lang.en.features import FeaturesMessage as _EnFeatures
 from middlewares.lang.en.files import FilesMessage as _EnFiles
+from middlewares.lang.en.folders import FoldersMessage as _EnFolders
 from middlewares.lang.en.generations import GenerationsMessage as _EnGenerations
-from middlewares.lang.en.feature_management import (
-    FeatureManagementMessage as _EnFeatureManagement,
-)
-from middlewares.lang.en.api_key_management import ApiKeyManagementMessage as _EnKeyManagement
-from middlewares.lang.en.menu_management import (
-    MenuManagementMessage as _EnMenuManagement,
-)
-from middlewares.lang.en.model_management import ModelManagementMessage as _EnModelManagement
-from middlewares.lang.en.prompt_template import (
-    PromptTemplateMessage as _EnPromptTemplate,
-)
+from middlewares.lang.en.guardrails import GuardrailsMessage as _EnGuardrails
+from middlewares.lang.en.menus import MenusMessage as _EnMenus
+from middlewares.lang.en.model_options import ModelOptionsMessage as _EnModelOptions
 from middlewares.lang.en.projects import ProjectsMessage as _EnProjects
-from middlewares.lang.en.setting import SettingMessage as _EnSetting
+from middlewares.lang.en.prompt_templates import PromptTemplatesMessage as _EnPromptTemplates
+from middlewares.lang.en.systems import SystemsMessage as _EnSystems
 from middlewares.lang.en.users import UsersMessage as _EnUsers
-from middlewares.lang.id.auth import AuthMessage as _IdAuth
-from middlewares.lang.id.common import CommonMessage as _IdCommon
+from middlewares.lang.id.admin_settings import AdminSettingsMessage as _IdAdminSettings
+from middlewares.lang.id.api_keys import ApiKeysMessage as _IdApiKeys
+from middlewares.lang.id.authentications import AuthenticationsMessage as _IdAuthentications
+from middlewares.lang.id.chat_assistants import ChatAssistantsMessage as _IdChatAssistants
 from middlewares.lang.id.employees import EmployeesMessage as _IdEmployees
-from middlewares.lang.id.equipment import EquipmentMessage as _IdEquipment
+from middlewares.lang.id.features import FeaturesMessage as _IdFeatures
 from middlewares.lang.id.files import FilesMessage as _IdFiles
+from middlewares.lang.id.folders import FoldersMessage as _IdFolders
 from middlewares.lang.id.generations import GenerationsMessage as _IdGenerations
-from middlewares.lang.id.feature_management import (
-    FeatureManagementMessage as _IdFeatureManagement,
-)
-from middlewares.lang.id.api_key_management import ApiKeyManagementMessage as _IdKeyManagement
-from middlewares.lang.id.menu_management import (
-    MenuManagementMessage as _IdMenuManagement,
-)
-from middlewares.lang.id.model_management import ModelManagementMessage as _IdModelManagement
-from middlewares.lang.id.prompt_template import (
-    PromptTemplateMessage as _IdPromptTemplate,
-)
+from middlewares.lang.id.guardrails import GuardrailsMessage as _IdGuardrails
+from middlewares.lang.id.menus import MenusMessage as _IdMenus
+from middlewares.lang.id.model_options import ModelOptionsMessage as _IdModelOptions
 from middlewares.lang.id.projects import ProjectsMessage as _IdProjects
-from middlewares.lang.id.setting import SettingMessage as _IdSetting
+from middlewares.lang.id.prompt_templates import PromptTemplatesMessage as _IdPromptTemplates
+from middlewares.lang.id.systems import SystemsMessage as _IdSystems
 from middlewares.lang.id.users import UsersMessage as _IdUsers
 
 DEFAULT_LANG = "en"
@@ -46,35 +38,39 @@ current_lang: ContextVar[str] = ContextVar("current_lang", default=DEFAULT_LANG)
 
 MESSAGES: dict[str, dict[str, str]] = {
     "en": {
-        **_EnAuth().message,
-        **_EnCommon().message,
+        **_EnAdminSettings().message,
+        **_EnApiKeys().message,
+        **_EnAuthentications().message,
+        **_EnChatAssistants().message,
         **_EnEmployees().message,
-        **_EnEquipment().message,
+        **_EnFeatures().message,
         **_EnFiles().message,
+        **_EnFolders().message,
         **_EnGenerations().message,
-        **_EnFeatureManagement().message,
-        **_EnKeyManagement().message,
-        **_EnMenuManagement().message,
-        **_EnModelManagement().message,
-        **_EnPromptTemplate().message,
+        **_EnGuardrails().message,
+        **_EnMenus().message,
+        **_EnModelOptions().message,
         **_EnProjects().message,
-        **_EnSetting().message,
+        **_EnPromptTemplates().message,
+        **_EnSystems().message,
         **_EnUsers().message,
     },
     "id": {
-        **_IdAuth().message,
-        **_IdCommon().message,
+        **_IdAdminSettings().message,
+        **_IdApiKeys().message,
+        **_IdAuthentications().message,
+        **_IdChatAssistants().message,
         **_IdEmployees().message,
-        **_IdEquipment().message,
+        **_IdFeatures().message,
         **_IdFiles().message,
+        **_IdFolders().message,
         **_IdGenerations().message,
-        **_IdFeatureManagement().message,
-        **_IdKeyManagement().message,
-        **_IdMenuManagement().message,
-        **_IdModelManagement().message,
-        **_IdPromptTemplate().message,
+        **_IdGuardrails().message,
+        **_IdMenus().message,
+        **_IdModelOptions().message,
         **_IdProjects().message,
-        **_IdSetting().message,
+        **_IdPromptTemplates().message,
+        **_IdSystems().message,
         **_IdUsers().message,
     },
 }

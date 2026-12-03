@@ -6,7 +6,7 @@ from apps.controller.core import PlainDependencies
 from utils import get_project_root
 
 
-class CommonController(PlainDependencies):
+class SystemsController(PlainDependencies):
     @controller.get(
         "/",
         summary="Root.",

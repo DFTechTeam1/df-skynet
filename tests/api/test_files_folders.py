@@ -3,6 +3,7 @@ import pytest_asyncio
 from uuid import uuid4
 from httpx import TimeoutException
 from sqlalchemy import select
+from middlewares.lang import resolve_message
 from services.mysql.factory.df_engine_model_options import DfEngineModelOptionsFactory
 from services.mysql.factory.df_engine_menus import DfEngineMenusFactory
 from services.mysql.factory.df_engine_features import DfEngineFeaturesFactory
@@ -165,13 +166,14 @@ async def test_rename_by_a_coworker_rewrites_files_and_updated_by(
 
 @pytest.mark.asyncio
 async def test_rename_type_root_is_refused(authed_client, project_task, user_id, mock_udin):
-    """422 folder_action_not_permitted for `upload/images` (main folder); Udin is never called."""
+    """422 folder_rename_not_permitted for `upload/images` (main folder); Udin is never called."""
     root = f"{_root(project_task)}/upload/images"
     _upload(project_task, user_id, f"{root}/a.jpg")
     resp = await authed_client.call(
         "PATCH", _url(project_task.project.uid), json={"path": root, "name": "x"}, raise_for_status=False
     )
     assert resp.status_code == 422
+    assert resp.json()["message"] == resolve_message("folder_rename_not_permitted", "en")
     assert mock_udin.calls == []
 
 
@@ -229,7 +231,7 @@ async def test_delete_generated_folder_keeps_files_and_skips_delete_files(
 
 @pytest.mark.asyncio
 async def test_delete_type_root_is_refused(authed_client, project_task, user_id, mock_udin):
-    """422 folder_action_not_permitted for `upload`; Udin is never called."""
+    """422 folder_delete_not_permitted for `upload`; Udin is never called."""
     _upload(project_task, user_id, f"{_root(project_task)}/upload/images/a.jpg")
     resp = await authed_client.call(
         "DELETE",
@@ -238,6 +240,7 @@ async def test_delete_type_root_is_refused(authed_client, project_task, user_id,
         raise_for_status=False,
     )
     assert resp.status_code == 422
+    assert resp.json()["message"] == resolve_message("folder_delete_not_permitted", "en")
     assert mock_udin.calls == []
 
 

@@ -1,0 +1,25 @@
+class ChatAssistantsMessage:
+    def __init__(self) -> None:
+        self.message: dict[str, str] = {
+            "chat_queue_unavailable": "Pesan Anda belum dapat dimasukkan ke antrean. Silakan coba beberapa saat lagi.",
+            "chat_assistant_not_found": "Chat ini tidak ditemukan.",
+            "chat_assistant_not_owner": "Hanya pembuat chat ini yang dapat mengaksesnya.",
+            "chat_session_rate_limit_exceeded": "Kamu terlalu cepat membuat sesi chat. Maksimal {times} sesi setiap {seconds} detik, silakan tunggu sebentar sebelum mencoba lagi.",
+            "chat_session_not_found": "Sesi chat tidak ditemukan.",
+            "chat_session_archieve_not_owner": "Anda tidak dapat mengarsipkan sesi chat milik orang lain.",
+            "chat_session_update_not_owner": "Anda tidak dapat mengubah sesi chat milik orang lain.",
+            "chat_assistant_archived": "Chat ini diarsipkan. Batalkan pengarsipan dulu untuk melanjutkan percakapan.",
+            "chat_assistant_limit_reached": "Chat ini sudah penuh: batas {max} pesan berhasil sudah tercapai, termasuk pesan kamu dan balasan asisten. Pesan yang gagal beserta balasan error-nya tidak dihitung. Kamu tidak bisa mengirim atau mengirim ulang pesan di chat ini lagi. Untuk melanjutkan, mulai chat baru.",
+            "chat_assistant_settings_not_configured": "Batas chat assistant belum dikonfigurasi. Silakan hubungi admin.",
+            "chat_assistant_transfer_failed": "Chat sebelumnya terlalu panjang untuk diringkas saat ini. Silakan mulai chat baru.",
+            "chat_assistant_nothing_to_transfer": "Belum ada yang bisa dipindahkan. Chat ini belum memiliki pesan yang sudah dijawab.",
+            "chat_assistant_not_resendable": "Pesan ini tidak dapat dikirim ulang. Hanya pesan kamu yang diblokir atau belum dijawab yang dapat dikirim ulang.",
+            "chat_assistant_not_generatable": "Opsi buat prompt ini sudah tidak aktif. Lihat pesan terbaru: gunakan tombol buat prompt di sana jika ada, atau lanjutkan chat sampai asisten menawarkan untuk menulis prompt lagi.",
+            "chat_assistant_confirm_generate_prompt": "Konteks percakapan sudah cukup untuk saya menuliskan prompt. Apakah Anda ingin saya menuliskannya sekarang?",
+            "chat_assistant_attachment_limit_reached": "Chat ini dibatasi {max} file berbeda, dan {used} file sudah dikirim. Kamu hanya bisa menambah {remaining} file baru lagi. Hapus file baru yang berlebih, lalu kirim ulang. Memakai ulang file yang sudah dikirim di chat ini tidak mengurangi kuota.",
+            "chat_assistant_attachment_limit_full": "Chat ini dibatasi {max} file berbeda, dan {used} file sudah dikirim, jadi kamu tidak bisa menambah file baru. Gunakan file yang sudah dikirim di chat ini, atau mulai chat baru untuk menambah file baru.",
+            "chat_assistant_video_not_supported": "Model asisten tidak dapat membaca video. Hapus videonya, atau minta admin memilih model yang mendukung input video.",
+            "chat_assistant_feature_not_configured": "Asisten chat belum diatur. Silakan minta administrator untuk mengaktifkan fitur asisten chat.",
+            "enhance_prompt_feature_not_configured": "Pembuatan prompt belum diatur. Silakan minta administrator untuk mengaktifkan fitur enhance prompt.",
+            "chat_assistant_failed": "Maaf, asisten belum bisa membalas pesan ini. Silakan coba kirim ulang. Jika masih gagal, mulai chat baru atau hubungi admin.",
+        }

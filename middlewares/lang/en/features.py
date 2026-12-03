@@ -1,4 +1,4 @@
-class FeatureManagementMessage:
+class FeaturesMessage:
     def __init__(self) -> None:
         self.message: dict[str, str] = {
             "feature_not_found": "Feature not found.",
