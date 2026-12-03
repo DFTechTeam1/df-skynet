@@ -30,7 +30,7 @@ from utils.formatter import format_credits
 from utils.serializer import serialize
 
 
-class APIKeyManagementController(CoreDependencies):
+class ApiKeysController(CoreDependencies):
     @controller.post(
         "/key-management",
         summary="Create an API key.",

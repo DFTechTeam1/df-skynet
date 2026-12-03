@@ -13,7 +13,7 @@ from error import ServiceError, BaseError
 from utils import local_time
 
 
-class UserPreferenceController(CoreDependencies):
+class UserPreferencesController(CoreDependencies):
     @controller.get(
         "/user-preference",
         summary="Fetch the current user's preferences.",

@@ -2,7 +2,7 @@
 together. Deliberately never calls POST /models (sync) — that endpoint
 reconciles a WHOLE usage type against OpenRouter and would mass-disable real,
 already-synced rows if driven by a small fake response (see
-tests/api/test_model_management_sync.py for how that's tested safely
+tests/api/test_model_options_sync.py for how that's tested safely
 instead). Journeys here start from rows created directly via the model
 factory, standing in for "already synced" models, and only ever act on them
 by uid.
