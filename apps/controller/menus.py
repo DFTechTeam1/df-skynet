@@ -25,7 +25,7 @@ from utils.serializer import serialize
 menu_management_service = MenuManagementService()
 
 
-class MenuManagementController(CoreDependencies):
+class MenusController(CoreDependencies):
     @controller.get(
         "/menu-management",
         summary="List or search menus.",

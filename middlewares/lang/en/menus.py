@@ -1,4 +1,4 @@
-class MenuManagementMessage:
+class MenusMessage:
     def __init__(self) -> None:
         self.message: dict[str, str] = {
             "menu_not_found": "Menu not found.",

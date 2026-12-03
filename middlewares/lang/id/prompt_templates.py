@@ -1,4 +1,4 @@
-class PromptTemplateMessage:
+class PromptTemplatesMessage:
     def __init__(self) -> None:
         self.message: dict[str, str] = {
             "prompt_template_already_exists": "Prompt template dengan nama yang sama sudah ada.",

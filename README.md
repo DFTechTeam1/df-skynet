@@ -45,7 +45,7 @@ DF Engine isn't a separate product with its own accounts — it shares the same 
 
 FastAPI + [fastapi-controller](https://pypi.org/project/fastapi-controller/) · SQLModel/SQLAlchemy (async, MySQL) · Alembic · Celery + Redis · Pusher · pydantic-ai/OpenRouter · Scalar API docs · pytest · uv · ruff. Python 3.11+ (see `.python-version`).
 
-All routes are served under `/api` (e.g. `GET /api/menu-management`). Interactive API docs (Scalar) come from [apps/controller/common.py](apps/controller/common.py) and [config/openapi.py](config/openapi.py).
+All routes are served under `/api` (e.g. `GET /api/menu-management`). Interactive API docs (Scalar) come from [apps/controller/systems.py](apps/controller/systems.py) and [config/openapi.py](config/openapi.py).
 
 ## API modules
 
@@ -153,7 +153,7 @@ Name files `YYYY_MM_DD_HHMM-<rev>_<slug>.py`. Update the matching model in `serv
 
 ```bash
 sh script/run_test.sh --env dev --test all    # unit | api | e2e | all
-PYTHONPATH=. .venv/bin/python -m pytest tests/api/test_menu_management_create.py   # one file
+PYTHONPATH=. .venv/bin/python -m pytest tests/api/test_menus_create.py   # one file
 ```
 
 API and e2e tests run against the real database configured in the env file and create data through factories, so run them against a dev database, not production. Every new endpoint or payload field should come with an `api/` test (and an `e2e/` step if it joins a journey).

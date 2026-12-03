@@ -19,8 +19,8 @@ def credits_store(monkeypatch):
         state["stored"] = dict(state["live"])
         return state["stored"]
 
-    monkeypatch.setattr("apps.controller.api_key_management.get_stored_credits", fake_get_stored)
-    monkeypatch.setattr("apps.controller.api_key_management.refresh_credits", fake_refresh)
+    monkeypatch.setattr("apps.controller.api_keys.get_stored_credits", fake_get_stored)
+    monkeypatch.setattr("apps.controller.api_keys.refresh_credits", fake_refresh)
     return state
 
 
