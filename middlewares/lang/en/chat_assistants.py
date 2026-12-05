@@ -21,5 +21,6 @@ class ChatAssistantsMessage:
             "chat_assistant_video_not_supported": "The assistant model can't read video. Remove the video, or ask an administrator to choose a model that supports video input.",
             "chat_assistant_feature_not_configured": "The chat assistant hasn't been set up yet. Please ask an administrator to activate the chat assistant feature.",
             "enhance_prompt_feature_not_configured": "Prompt generation hasn't been set up yet. Please ask an administrator to activate the enhance prompt feature.",
+            "chat_assistant_safety_margin_invalid": "The chat assistant's safety margin is set to {value}, but it must be a number from 0 to 1 (for example 0.9). Please ask an administrator to correct the safety margin setting.",
             "chat_assistant_failed": "Sorry, the assistant couldn't reply to this message. Please try sending it again. If this keeps happening, start a new chat or contact your admin.",
         }

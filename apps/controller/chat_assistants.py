@@ -14,11 +14,16 @@ from apps.dependency.rate_limitter import rate_limit
 from error import AuthorizationError, BaseError, ServiceError
 from log import logging
 from schemas.payload.feature_management import FeatureTypes
+from schemas.format.openrouter import ChatAssistantResponse, PromptGuardrailResponse
 from schemas.payload.chat_assistants import ContinueSessionPayload, CreateNewSessionPayload, UpdateSessionPayload
 from middlewares.lang import current_lang
 from services.pusher import send_chat_insertion
 from services.rmq.publisher import publish_message
-from services.openrouter import CHAT_ASSISTANT_INSTRUCTION, GENERATE_PROMPT_INSTRUCTION, GUARDRAIL_INSTRUCTION
+from static.variables.chat_assistant import (
+    PROMPT_VALIDATION_INSTRUCTION,
+    GENERATE_PROMPT_INSTRUCTION,
+    CHAT_ASSISTANT_INSTRUCTION,
+)
 from schemas.response import PaginationResponse, Response
 from schemas.format.chat_assistants import (
     ChatAttachment,
@@ -30,6 +35,7 @@ from schemas.format.chat_assistants import (
 from schemas.format.openrouter import Attachment, Message, is_video
 from schemas.payload.admin_settings import ChatAssistantSettings
 from services.chat_transcript import build_transcript
+from services.chat_assistants import max_token_model
 from utils import local_time
 from utils.formatter import format_udin_url, format_user_employees
 from services.mysql import query
@@ -110,7 +116,7 @@ class ChatAssistantsController(CoreDependencies):
                 == select(Projects.id).where(Projects.uid == str(project_uid)).scalar_subquery(),  # type: ignore
                 DfEngineChatSessions.menu_id
                 == select(DfEngineMenus.id).where(DfEngineMenus.uid == str(menu_uid)).scalar_subquery(),  # type: ignore
-                DfEngineChatSessions.created_by == int(self.user["user_id"]),
+                DfEngineChatSessions.created_by == self.user["user_id"],
             ]
             if archieved is not None:
                 filters.append(
@@ -251,7 +257,7 @@ class ChatAssistantsController(CoreDependencies):
                 session = ProjectChatSession.format(
                     {**row, **stats.get(row["id"], {}), "creator": creator}, chat_assistant_settings
                 )
-                is_owner = row["created_by"] == int(self.user["user_id"])
+                is_owner = row["created_by"] == self.user["user_id"]
                 session.action.can_update = is_owner
                 session.action.can_set_archieve = session.action.can_set_archieve and is_owner
                 session.action.can_transfer_knowledge = session.action.can_transfer_knowledge and is_owner
@@ -487,7 +493,7 @@ class ChatAssistantsController(CoreDependencies):
 
             # Load the current user with their employee
             get_user = await self.user_repo.get_user(
-                filters=(Users.id == int(self.user["user_id"]),),
+                filters=(Users.id == self.user["user_id"],),
                 columns=(Users,),
                 options=(
                     load_only(Users.id),  # type: ignore
@@ -724,7 +730,7 @@ class ChatAssistantsController(CoreDependencies):
                 model_id=assistant_model["id"],
                 apikeyable_id=project_api_key["id"],
                 apikeyable_type=DfEngineApiKeys.__name__,
-                created_by=int(self.user["user_id"]),
+                created_by=self.user["user_id"],
                 content=schema.content,
             )
             try:
@@ -769,27 +775,27 @@ class ChatAssistantsController(CoreDependencies):
             if prompt_validations:
                 guardrail_messages = [
                     Message.build("system", text).to_payload()
-                    for text in (GUARDRAIL_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
+                    for text in (PROMPT_VALIDATION_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
                 ]
                 guardrail_messages.append(user_message)
 
             content_messages = [Message.build("system", text).to_payload() for text in system_texts]
             content_messages.append(user_message)
 
-            rmq_message = {
-                "type": "guardrail_validation" if prompt_validations else "chat_assistant",
+            consumer_payload = {
                 "lang": current_lang.get(),
-                "user_id": int(self.user["user_id"]),
-                "guardrail": guardrail_messages,
-                "content": content_messages,
-                "api_key": project_api_key,
+                "prompt_validations": guardrail_messages,
+                "chat_assistants": content_messages,
                 "model": assistant_model,
+                "api_key": project_api_key,
                 "project_id": project["id"],
                 "menu_id": menu["id"],
                 "session_id": new_session.id,
                 "session_uid": session_uid,
+                "sourceable": DfEngineChatSessions.__name__,
                 "chat_id": user_chat.id,
                 "chat_uid": user_chat.uid,
+                "user_id": self.user["user_id"],
                 "attachments": [
                     {
                         "uid": a["uid"],
@@ -801,9 +807,10 @@ class ChatAssistantsController(CoreDependencies):
                     for a in user_attachments
                 ],
             }
+
             await self.db.commit()
             send_chat_insertion("success", str(new_session.uid), user_chat.uid)
-            await publish_message(rmq_message)
+            await publish_message(consumer_payload)
             response.data = new_session.uid
         except BaseError:
             raise
@@ -863,7 +870,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]) and "root" not in self.user["roles"]:  # type: ignore
+            if session["created_by"] != self.user["user_id"] and "root" not in self.user["roles"]:  # type: ignore
                 raise AuthorizationError(message="chat_assistant_not_owner")
 
             response.data = [ChatMessage.format(message).model_dump() for message in session["chat_assistants"]]
@@ -894,7 +901,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 logging.warning(
                     f"[chat-assistant:message] user={self.user['user_id']} tried to read "
                     f"session={session_uid} owned by user={session['created_by']}"
@@ -966,7 +973,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 raise AuthorizationError(message="chat_session_update_not_owner")
 
             # allowed whether archived or not
@@ -996,7 +1003,7 @@ class ChatAssistantsController(CoreDependencies):
 
     @controller.post(
         "/chat-assistants/{session_uid}",
-        summary="Continue a chat session.",
+        summary="Continue chat session.",
         description=(
             "Sends a new message into an existing chat session. The assistant sees the whole conversation so far (earlier replies and images included), so the user can build on the earlier context. When the assistant has asked whether to write the prompt now and the user says yes, send that answer with `generate_prompt` set to true: the assistant then writes the final prompt from the whole chat, including the attached images. This only works while such a question is waiting; otherwise the request is refused. The message is queued like in a new session: prompt guardrails run first when they are active, then the assistant answers, and a `chat-response` push announces the reply. Only the session's creator can do this; an archived session, or one that already holds the maximum number of messages, is rejected. Returns the uid of the message that was stored."
         ),
@@ -1039,6 +1046,7 @@ class ChatAssistantsController(CoreDependencies):
                             DfEngineChatAssistants.content,  # type: ignore
                             DfEngineChatAssistants.status_code,  # type: ignore
                             DfEngineChatAssistants.will_generate_prompt,  # type: ignore
+                            DfEngineChatAssistants.estimated_completion_token,  # type: ignore
                         ),
                         selectinload(DfEngineChatAssistants.chat_references)  # type: ignore
                         .selectinload(DfEngineChatReferences.attachment)  # type: ignore
@@ -1051,7 +1059,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 logging.warning(f"{log_prefix} not the creator (owner={session['created_by']})")
                 raise AuthorizationError(message="chat_assistant_not_owner")
             if session["archieved_at"]:
@@ -1236,7 +1244,7 @@ class ChatAssistantsController(CoreDependencies):
 
             # Load the current user with their employee
             get_user = await self.user_repo.get_user(
-                filters=(Users.id == int(self.user["user_id"]),),
+                filters=(Users.id == self.user["user_id"],),
                 columns=(Users,),
                 options=(
                     load_only(Users.id),  # type: ignore
@@ -1489,7 +1497,7 @@ class ChatAssistantsController(CoreDependencies):
                 model_id=assistant_model["id"],
                 apikeyable_id=project_api_key["id"],
                 apikeyable_type=DfEngineApiKeys.__name__,
-                created_by=int(self.user["user_id"]),
+                created_by=self.user["user_id"],
                 content=schema.content,
             )
             try:
@@ -1532,31 +1540,9 @@ class ChatAssistantsController(CoreDependencies):
             if prompt_validations:
                 guardrail_messages = [
                     Message.build("system", text).to_payload()
-                    for text in (GUARDRAIL_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
+                    for text in (PROMPT_VALIDATION_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
                 ]
                 guardrail_messages.append(user_message)
-
-            # Every distinct file used in the chat so far plus the new ones, so a generation prompt can mention any
-            all_attachments: dict[tuple[str, int], dict[str, Any]] = {}
-            for row in history_rows:
-                if (row["status_code"] or 200) != 200:
-                    continue
-                for ref in row["chat_references"]:
-                    attachment = ref["attachment"]
-                    file = attachment["upload_file"] or attachment["generation_result"]
-                    all_attachments.setdefault(
-                        (attachment["sourceable_type"], attachment["sourceable_id"]),
-                        {
-                            "uid": file["uid"],
-                            "id": attachment["sourceable_id"],
-                            "sourceable_type": attachment["sourceable_type"],
-                        },
-                    )
-            for a in user_attachments:
-                all_attachments.setdefault(
-                    (sourceable_types[a["type"]], a["id"]),
-                    {"uid": a["uid"], "id": a["id"], "sourceable_type": sourceable_types[a["type"]]},
-                )
 
             # A new params block goes with the other system messages, in front of the conversation
             content_messages = [
@@ -1571,12 +1557,24 @@ class ChatAssistantsController(CoreDependencies):
                 ),
             ]
 
-            rmq_message = {
-                "type": "guardrail_validation" if prompt_validations else "chat_assistant",
+            # MAX_TOKEN_TO_COMPACT = 25
+            # NEED_TO_COMPACT = False
+            # COMPACT_MESSAGES = {}
+
+            # for idx, message in enumerate(history_rows):
+            #     pass
+
+            lowest_context_model = await self.model_option_repo.get_smallest_context_model()
+            allowed_token_model = max_token_model(
+                lowest_context_model["top_provider"]["context_length"],
+                lowest_context_model["top_provider"]["max_completion_tokens"],
+            )
+
+            consumer_payload = {
                 "lang": current_lang.get(),
-                "user_id": int(self.user["user_id"]),
-                "guardrail": guardrail_messages,
-                "content": content_messages,
+                "user_id": self.user["user_id"],
+                "prompt_validations": guardrail_messages,
+                "chat_assistants": content_messages,
                 "api_key": project_api_key,
                 "model": assistant_model,
                 "project_id": project["id"],
@@ -1590,12 +1588,11 @@ class ChatAssistantsController(CoreDependencies):
                     {"uid": a["uid"], "id": a["id"], "sourceable_type": sourceable_types[a["type"]]}
                     for a in user_attachments
                 ],
-                "all_attachments": list(all_attachments.values()),
             }
-            await self.db.commit()
-            send_chat_insertion("success", str(session_uid), user_chat_uid)
-            await publish_message(rmq_message)
-            response.data = user_chat_uid
+            # await self.db.commit()
+            # send_chat_insertion("success", str(session_uid), user_chat_uid)
+            # await publish_message(rmq_message)
+            response.data = allowed_token_model
         except BaseError:
             raise
         except Exception:
@@ -1631,7 +1628,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 raise AuthorizationError(message="chat_session_archieve_not_owner")
 
             new_archieved_at = None if session["archieved_at"] else local_time()
@@ -1711,7 +1708,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 logging.warning(f"{log_prefix} not the creator (owner={session['created_by']})")
                 raise AuthorizationError(message="chat_assistant_not_owner")
             if session["archieved_at"]:
@@ -1898,7 +1895,7 @@ class ChatAssistantsController(CoreDependencies):
 
             # Load the current user with their employee
             get_user = await self.user_repo.get_user(
-                filters=(Users.id == int(self.user["user_id"]),),
+                filters=(Users.id == self.user["user_id"],),
                 columns=(Users,),
                 options=(
                     load_only(Users.id),  # type: ignore
@@ -2042,7 +2039,7 @@ class ChatAssistantsController(CoreDependencies):
                 model_id=assistant_model["id"],
                 apikeyable_id=project_api_key["id"],
                 apikeyable_type=DfEngineApiKeys.__name__,
-                created_by=int(self.user["user_id"]),
+                created_by=self.user["user_id"],
                 content=target["content"],
             )
             try:
@@ -2088,34 +2085,17 @@ class ChatAssistantsController(CoreDependencies):
             if prompt_validations:
                 guardrail_messages = [
                     Message.build("system", text).to_payload()
-                    for text in (GUARDRAIL_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
+                    for text in (PROMPT_VALIDATION_INSTRUCTION.strip(), *(v["instruction"] for v in prompt_validations))
                 ]
                 guardrail_messages.append(user_message)
 
             content_messages = [*history, user_message]
 
-            # Every distinct file the model could see up to this message, so a generation prompt can mention any.
-            # Messages that were blocked or failed are skipped, as they are in the history.
-            all_attachments: dict[tuple[str, int], dict[str, Any]] = {}
-            for row in [*[r for r in rows_before if (r["status_code"] or 200) == 200], target]:
-                for ref in row["chat_references"]:
-                    attachment = ref["attachment"]
-                    file = attachment["upload_file"] or attachment["generation_result"]
-                    all_attachments.setdefault(
-                        (attachment["sourceable_type"], attachment["sourceable_id"]),
-                        {
-                            "uid": file["uid"],
-                            "id": attachment["sourceable_id"],
-                            "sourceable_type": attachment["sourceable_type"],
-                        },
-                    )
-
             rmq_message = {
-                "type": "guardrail_validation" if prompt_validations else "chat_assistant",
                 "lang": current_lang.get(),
-                "user_id": int(self.user["user_id"]),
-                "guardrail": guardrail_messages,
-                "content": content_messages,
+                "user_id": self.user["user_id"],
+                "prompt_validations": guardrail_messages,
+                "chat_assistants": content_messages,
                 "api_key": project_api_key,
                 "model": assistant_model,
                 "project_id": project["id"],
@@ -2132,7 +2112,6 @@ class ChatAssistantsController(CoreDependencies):
                     }
                     for ref in target["chat_references"]
                 ],
-                "all_attachments": list(all_attachments.values()),
             }
             await self.db.commit()
             send_chat_insertion("success", str(session_uid), user_chat_uid)
@@ -2187,7 +2166,7 @@ class ChatAssistantsController(CoreDependencies):
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
             )
-            if session["created_by"] != int(self.user["user_id"]):  # type: ignore
+            if session["created_by"] != self.user["user_id"]:  # type: ignore
                 logging.warning(f"{log_prefix} not the creator (owner={session['created_by']})")
                 raise AuthorizationError(message="chat_assistant_not_owner")
 
@@ -2349,7 +2328,7 @@ class ChatAssistantsController(CoreDependencies):
 
             # Load the current user with their employee
             get_user = await self.user_repo.get_user(
-                filters=(Users.id == int(self.user["user_id"]),),
+                filters=(Users.id == self.user["user_id"],),
                 columns=(Users,),
                 options=(
                     load_only(Users.id),  # type: ignore
@@ -2491,7 +2470,7 @@ class ChatAssistantsController(CoreDependencies):
             rmq_message = {
                 "type": "transfer_knowledge",
                 "lang": current_lang.get(),
-                "user_id": int(self.user["user_id"]),
+                "user_id": self.user["user_id"],
                 "api_key": project_api_key,
                 "model": assistant_model,
                 "project_id": project["id"],

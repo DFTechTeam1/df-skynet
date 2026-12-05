@@ -27,6 +27,7 @@ class DfEngineGuardrailValidationsFactory(SQLAlchemyModelFactory):
     status_code = 200
     total_tokens = 0
     cached_tokens = 0
+    completion_tokens = 0
     cost = 0
     exchange_rate = 0
     created_by = None

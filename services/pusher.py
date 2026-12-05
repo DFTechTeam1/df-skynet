@@ -74,11 +74,8 @@ def send_max_conversation_reached(session_uid: str) -> None:
         logging.exception(f"pusher max conversation failed session_uid={session_uid}")
 
 
-def send_chat_insertion(
-    status: Literal["success", "failed"], session_uid: str, user_chat_uid: Optional[str] = None
-) -> None:
-    """Tells the FE whether the user's message was saved to the DB (not the model's answer: that is `chat-response`)."""
+def send_chat_insertion(status: Literal["success", "failed"], session_uid: str, chat_uid: str) -> None:
     try:
-        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-insertion", {"s": status, "cid": user_chat_uid})
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-insertion", {"s": status, "cid": chat_uid})
     except Exception:
-        logging.exception(f"pusher chat insertion failed session_uid={session_uid} chat_uid={user_chat_uid}")
+        logging.exception(f"pusher chat insertion failed session_uid={session_uid} chat_uid={chat_uid}")
