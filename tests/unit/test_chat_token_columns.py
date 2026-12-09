@@ -55,10 +55,17 @@ def test_prompt_tokens_forced_to_zero_for_non_assistant_rows(role):
     assert row.prompt_tokens == 0
 
 
-def test_accuracy_is_zero_without_actual_tokens():
-    row = _row("user")
+def test_assistant_accuracy_is_zero_without_actual_tokens():
+    row = _row("assistant")
     _set_token_columns(None, None, row)
     assert row.accuracy_completion_token == 0
+
+
+@pytest.mark.parametrize("role", ["user", "system"])
+def test_user_and_system_rows_count_their_estimate_as_actual(role):
+    row = _row(role, actual_completion_token=999)
+    _set_token_columns(None, None, row)
+    assert row.actual_completion_token == row.estimated_completion_token
 
 
 def test_estimation_and_accuracy_can_run_on_their_own():

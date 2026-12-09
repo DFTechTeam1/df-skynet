@@ -5,7 +5,7 @@ def test_will_generate_prompt_is_a_required_strict_field():
     schema = ChatAssistantResponse.model_json_schema()
     assert "will_generate_prompt" in schema["required"] and "has_generation_prompt" in schema["required"]
     assert schema["additionalProperties"] is False
-    fmt = ChatAssistantResponse.response_format("chat_reply")
+    fmt = ChatAssistantResponse.response_format()
     assert fmt["json_schema"]["strict"] is True
 
 

@@ -11,15 +11,16 @@ def estimate_tokens(text: str) -> int:
     return -(-len(text) // CHARS_PER_TOKEN)
 
 
-def build_transcript(rows: list[dict[str, Any]], max_message_chars: int) -> list[str]:
-    """One text block per answered user/assistant row, oldest first; blocked and failed rows are left out."""
+def build_transcript(rows: list[dict[str, Any]], max_message_chars: Optional[int] = None) -> list[str]:
+    """One text block per answered user/assistant row, oldest first; blocked and failed rows are left out.
+    A message is cut at `max_message_chars`; None keeps it whole."""
     labels = {"user": "User", "assistant": "Assistant"}
     blocks = []
     for row in rows:
         if row["role"] not in labels or (row.get("status_code") or 200) != 200:
             continue
         content = row["content"]
-        if len(content) > max_message_chars:
+        if max_message_chars is not None and len(content) > max_message_chars:
             content = content[:max_message_chars] + CUT_MARKER
         blocks.append(f"{labels[row['role']]}: {content}")
     return blocks

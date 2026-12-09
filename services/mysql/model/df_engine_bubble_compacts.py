@@ -3,7 +3,7 @@ from typing import Any
 from uuid import uuid4
 from typing import Optional
 from sqlmodel import Column, Field, Relationship, SQLModel
-from sqlalchemy import CHAR, DECIMAL, ForeignKey, Index, and_, String, event
+from sqlalchemy import CHAR, DECIMAL, ForeignKey, Index, and_, String, Text, event
 from sqlalchemy.dialects.mysql import BIGINT, DOUBLE
 from sqlalchemy.orm import foreign
 from services.mysql.model.df_engine_api_key_snapshots import DfEngineApiKeySnapshots
@@ -22,6 +22,9 @@ class DfEngineBubbleCompacts(SQLModel, table=True):
     uid: str = Field(default_factory=lambda: str(uuid4()), sa_column=Column(CHAR(36), nullable=False, unique=True))
     session_id: int = Field(sa_column=Column(BIGINT(unsigned=True), nullable=False))
     role: str = Field(default="system", sa_column=Column(String(255), nullable=False))
+    content: str = Field(sa_column=Column(Text(length=4294967295), nullable=False))
+    type: str = Field(sa_column=Column(String(4), nullable=False))
+    triggered_by: int = Field(sa_column=Column(BIGINT(unsigned=True), nullable=False))
     latest_row_id: int = Field(sa_column=Column(BIGINT(unsigned=True), nullable=False))
     apikeyable_id: int = Field(sa_column=Column(BIGINT(unsigned=True), nullable=False))
     apikeyable_type: str = Field(sa_column=Column(String(255), nullable=False))
@@ -35,6 +38,10 @@ class DfEngineBubbleCompacts(SQLModel, table=True):
     cost: Decimal = Field(default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0"))
     exchange_rate: Decimal = Field(
         default=Decimal("0"), sa_column=Column(DECIMAL(20, 8), nullable=False, server_default="0")
+    )
+
+    duration_ms: Decimal = Field(
+        default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0")
     )
 
     model_option: Optional["DfEngineModelOptions"] = Relationship()  # type: ignore

@@ -1,15 +1,29 @@
+"""Queue workers. Run one per container: `python -m services.rmq.consumer chat` or `... compact`.
+
+chat     chat_assistant_queue: prompt guardrail, chat answer, resend (prefetch CHAT_CONSUMER_PREFETCH)
+compact  chat_compact_queue: PRE and POST compaction (prefetch COMPACT_CONSUMER_PREFETCH)
+"""
+
 import json
 import asyncio
-from typing import Any, Awaitable, Callable, Optional
+import sys
+from typing import Any, Awaitable, Callable
 from aio_pika import connect_robust
 from aio_pika.abc import AbstractChannel, AbstractIncomingMessage
 from apps.secret import RABBITMQ_URL
 from log import logging
 from services.rmq.handlers.chat_assistant import run_chat_assistant
+from services.rmq.handlers.chat_failed import mark_chat_failed
+from services.rmq.handlers.compact_queue import handle_compact, queue_post_compact
 from services.rmq.handlers.prompt_validation import run_prompt_guardrail
-from services.rmq.publisher import FAILED_QUEUE_NAME, QUEUE_NAME, build_message
+from services.rmq.publisher import build_message, failed_queue_name
+from static.variables.chat_assistant import (
+    CHAT_CONSUMER_PREFETCH,
+    CHAT_QUEUE_NAME,
+    COMPACT_CONSUMER_PREFETCH,
+    COMPACT_QUEUE_NAME,
+)
 
-MAX_PARALLEL = 2
 MAX_RETRIES = 3
 
 Handler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -17,7 +31,7 @@ OnDead = Callable[[dict[str, Any], Exception], Awaitable[None]]
 
 
 async def consume(
-    handler: Handler, on_dead: OnDead | None = None, prefetch: int = MAX_PARALLEL, max_retries: int = MAX_RETRIES
+    queue_name: str, handler: Handler, prefetch: int, on_dead: OnDead | None = None, max_retries: int = MAX_RETRIES
 ) -> None:
     # Listen to the queue and give every message to `handler`, at most `prefetch` at a time,
     # retrying a failed message up to `max_retries` times
@@ -25,26 +39,27 @@ async def consume(
     async with connection:
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=prefetch)
-        queue = await channel.declare_queue(QUEUE_NAME, durable=True)
-        await channel.declare_queue(FAILED_QUEUE_NAME, durable=True)
+        queue = await channel.declare_queue(queue_name, durable=True)
+        await channel.declare_queue(failed_queue_name(queue_name), durable=True)
 
         async def on_message(message: AbstractIncomingMessage) -> None:
-            await process(channel, message, handler, on_dead, max_retries)
+            await process(channel, message, queue_name, handler, on_dead, max_retries)
 
         await queue.consume(on_message)
-        logging.info("consuming %s (parallel=%s, max_retries=%s)", QUEUE_NAME, prefetch, max_retries)
+        logging.info("consuming %s (parallel=%s, max_retries=%s)", queue_name, prefetch, max_retries)
         await asyncio.Future()
 
 
 async def process(
     channel: AbstractChannel,
     message: AbstractIncomingMessage,
+    queue_name: str,
     handler: Handler,
     on_dead: OnDead | None,
     max_retries: int = MAX_RETRIES,
 ) -> None:
-    # Run the handler for one message. A failed message is republished with x-retry + 1 (after a 1s/2s/4s pause),
-    # or sent to the failed queue once it is out of retries.
+    # Run the handler for one message. A failed message is republished to the same queue with x-retry + 1
+    # (after a 1s/2s/4s pause), or sent to that queue's failed queue once it is out of retries.
     async with message.process(requeue=True):
         header_retry = message.headers.get("x-retry", 0)
         retry = header_retry if isinstance(header_retry, int) else 0
@@ -52,16 +67,21 @@ async def process(
         try:
             await handler(payload)
         except Exception as exc:
-            logging.exception("queue message failed (retry %s/%s)", retry, max_retries)
+            logging.exception("queue message failed on %s (retry %s/%s)", queue_name, retry, max_retries)
             if retry < max_retries:
                 await asyncio.sleep(2**retry)
-                await channel.default_exchange.publish(build_message(payload, retry + 1), routing_key=QUEUE_NAME)
+                await channel.default_exchange.publish(build_message(payload, retry + 1), routing_key=queue_name)
             else:
-                await dead_letter(channel, payload, retry, exc, on_dead)
+                await dead_letter(channel, queue_name, payload, retry, exc, on_dead)
 
 
 async def dead_letter(
-    channel: AbstractChannel, payload: dict[str, Any], retry: int, exc: Exception, on_dead: OnDead | None
+    channel: AbstractChannel,
+    queue_name: str,
+    payload: dict[str, Any],
+    retry: int,
+    exc: Exception,
+    on_dead: OnDead | None,
 ) -> None:
     # Out of retries: tell on_dead (its own errors are only logged), then park the message in the failed queue
     if on_dead:
@@ -69,10 +89,10 @@ async def dead_letter(
             await on_dead(payload, exc)
         except Exception:
             logging.exception("on_dead hook failed")
-    await channel.default_exchange.publish(build_message(payload, retry), routing_key=FAILED_QUEUE_NAME)
+    await channel.default_exchange.publish(build_message(payload, retry), routing_key=failed_queue_name(queue_name))
 
 
-async def dispatch(payload: dict[str, Any]) -> None:
+async def dispatch_chat(payload: dict[str, Any]) -> None:
     if payload.get("prompt_validations"):
         is_prompt_allowed = await run_prompt_guardrail(payload)
 
@@ -80,8 +100,21 @@ async def dispatch(payload: dict[str, Any]) -> None:
             return
 
     if payload.get("chat_assistants"):
-        await run_chat_assistant(payload)
+        reply_id = await run_chat_assistant(payload)
+        # POST: fold the answer into the summary, on the compact queue
+        if reply_id:
+            await queue_post_compact(payload, reply_id)
 
+
+# name: (queue, handler, prefetch, what to do when a message gives up after all retries)
+CONSUMERS: dict[str, tuple[str, Handler, int, OnDead]] = {
+    "chat": (CHAT_QUEUE_NAME, dispatch_chat, CHAT_CONSUMER_PREFETCH, mark_chat_failed),
+    "compact": (COMPACT_QUEUE_NAME, handle_compact, COMPACT_CONSUMER_PREFETCH, mark_chat_failed),
+}
 
 if __name__ == "__main__":
-    asyncio.run(consume(dispatch))
+    name = sys.argv[1] if len(sys.argv) > 1 else "chat"
+    if name not in CONSUMERS:
+        raise SystemExit(f"unknown consumer '{name}', use one of: {', '.join(CONSUMERS)}")
+    queue_name, handler, prefetch, on_dead = CONSUMERS[name]
+    asyncio.run(consume(queue_name, handler, prefetch, on_dead))

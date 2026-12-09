@@ -51,6 +51,10 @@ class DfEngineChatAssistants(SQLModel, table=True):
         default=0, sa_column=Column(DECIMAL(12, 6, asdecimal=False), nullable=False, server_default="0")
     )
 
+    duration_ms: Decimal = Field(
+        default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0")
+    )
+
     created_by_user: Optional["Users"] = Relationship()  # type: ignore
     chat_references: list["DfEngineChatReferences"] = Relationship()  # type: ignore
     model_option: Optional["DfEngineModelOptions"] = Relationship(back_populates="chat_assistants")  # type: ignore
@@ -79,6 +83,11 @@ class DfEngineChatAssistants(SQLModel, table=True):
         counted = self.role in ("user", "assistant")
         self.estimated_completion_token = estimate_completion_token(self.content or "") if counted else 0
 
+    def sync_actual_completion_token(self) -> None:
+        # Only the assistant has a real count (from the response usage); user/system rows count as their estimate
+        if self.role != "assistant":
+            self.actual_completion_token = self.estimated_completion_token
+
     def compute_accuracy_completion_token(self) -> None:
         self.accuracy_completion_token = completion_token_accuracy(
             self.estimated_completion_token, self.actual_completion_token or 0
@@ -98,6 +107,7 @@ class DfEngineChatAssistants(SQLModel, table=True):
 def _set_token_columns(_mapper: Any, _connection: Any, target: DfEngineChatAssistants) -> None:
     target.reset_prompt_tokens()
     target.compute_estimated_completion_token()
+    target.sync_actual_completion_token()
     target.compute_accuracy_completion_token()
 
 

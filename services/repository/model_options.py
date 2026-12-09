@@ -6,7 +6,7 @@ from schemas.format.files import ICON_COLOR_MAP
 from utils.formatter import format_datetime
 from typing import Any, Optional
 from datetime import date
-from sqlalchemy import cast, func
+from sqlalchemy import and_, cast, func
 from sqlalchemy.dialects.mysql import INTEGER
 from services.mysql.model import DfEngineModelOptions
 from services.mysql.model.df_engine_model_options import ModelUsageTypes
@@ -62,6 +62,11 @@ class ModelOptionRepository(BaseRepository):
             cast(DfEngineModelOptions.top_provider["max_completion_tokens"].as_string(), INTEGER(unsigned=True)), 0
         )
         year = local_time().year - year_before
+        output_modalities = DfEngineModelOptions.architecture["output_modalities"]
+        outputs_text_only = and_(
+            func.json_contains(output_modalities, '"text"') == 1,
+            func.json_length(output_modalities) == 1,
+        )
         return await self.get_model(
             columns=columns
             or (
@@ -77,6 +82,7 @@ class ModelOptionRepository(BaseRepository):
                 DfEngineModelOptions.knowledge_cutoff >= date(year, 1, 1),  # type: ignore
                 DfEngineModelOptions.knowledge_cutoff < date(year + 1, 1, 1),  # type: ignore
                 context_length > max_completion_tokens,
+                outputs_text_only,
             ),
             order_by=(context_length.asc(),),
             raise_if_null=raise_if_null,
