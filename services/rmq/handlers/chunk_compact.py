@@ -12,4 +12,4 @@ async def run_chunks(db: AsyncSession, payload: dict[str, Any], plan: CompactPla
         for done, rows in enumerate(plan.chunks, start=1):
             summary = await compact_rows(db, payload, plan, summary, rows, compact_type)
             if done < total:
-                send_compacting_session("on-progress", payload["session_uid"], COMPACT_PROGRESS_END * done // total)
+                send_compacting_session("on_progress", payload["session_uid"], COMPACT_PROGRESS_END * done // total)

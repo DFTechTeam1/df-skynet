@@ -75,16 +75,17 @@ def send_max_conversation_reached(session_uid: str) -> None:
 
 
 def send_compacting_session(
-    status: Literal["on-progress", "success", "failed"], session_uid: str, progress: int = 0
+    status: Literal["on_progress", "success", "failed"], session_uid: str, progress: int = 0
 ) -> None:
-    """Drives the FE loading bar. `on-progress` is sent from the start until the last chunk is done (progress 0 up to
-    99); the run ends with `success` or `failed`, always at progress 100."""
     try:
         get_pusher().trigger(
             f"chat-sessions-{session_uid}", "compacting-session", {"status": status, "progress": progress}
         )
     except Exception:
         logging.exception(f"pusher compacting session failed session_uid={session_uid} progress={progress}")
+
+    if status in ("success", "failed"):
+        broadcast_token()
 
 
 def send_chat_insertion(status: Literal["success", "failed"], session_uid: str, chat_uid: Optional[str] = None) -> None:

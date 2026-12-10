@@ -13,6 +13,7 @@ COMPACT_CONSUMER_PREFETCH = 3
 """How many messages each consumer works on at the same time."""
 COMPACT_PRE = "PRE"
 COMPACT_POST = "POST"
+COMPACT_TRANSFER = "XFER"
 COMPACT_PROGRESS_START = 0
 COMPACT_PROGRESS_END = 100
 """The FE loading bar always opens at START and closes at END, whether the run succeeded or failed."""
@@ -70,6 +71,10 @@ COMPACT_INSTRUCTION = """
     Drop greetings and repetition. Never invent anything and never answer the conversation, only summarise it.
     If a previous summary is given, merge it with the new messages into one summary.
     Write the summary in the language of the conversation, as plain text without emojis.
+    Also set `estimated_full_history_cost`: a rough estimate in USD of the input cost of the next chat request if it
+    carried the whole chat from the start, with no summary. Count the previous summary as standing in for the messages
+    it replaced. The chat model charges {prompt_price} USD per input token. It is only an estimate, but never leave it
+    at 0 when there is text.
 """
 
 PARAMS_INSTRUCTION = """

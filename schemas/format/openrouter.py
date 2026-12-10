@@ -194,3 +194,13 @@ class TransferKnowledgeResponse(StructuredResponse):
             "it updated with the new part of the chat, not just the new part. Plain text only: no emojis, icons or decorative symbols."
         ),
     )
+
+    estimated_full_history_cost: float = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Rough estimate, in USD, of the input cost of the next chat request if it carried the whole chat as it is "
+            "(every message from the start, no summary), at the input price given in the instructions. A plain number, "
+            "not text. 0 only when there is nothing to send."
+        ),
+    )

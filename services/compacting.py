@@ -1,5 +1,3 @@
-"""Pure helpers that decide when a chat is compacted and how its rows are split. No database, no network."""
-
 import json
 from typing import Any
 from error import DataValidationError

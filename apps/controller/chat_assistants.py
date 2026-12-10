@@ -25,6 +25,7 @@ from static.variables.chat_assistant import (
     CHAT_ASSISTANT_INSTRUCTION,
     COMPACT_PRE,
     COMPACT_QUEUE_NAME,
+    COMPACT_TRANSFER,
 )
 from schemas.response import PaginationResponse, Response
 from schemas.format.chat_assistants import (
@@ -35,9 +36,7 @@ from schemas.format.chat_assistants import (
 )
 from schemas.format.openrouter import Attachment, Message, is_video
 from schemas.payload.admin_settings import ChatAssistantSettings
-from services.chat_transcript import build_transcript
 from services.compacting import build_params_prompt, check_transfer_allowed
-from services.rmq.handlers.compact_bubble import get_latest_compact
 from utils import local_time
 from utils.formatter import format_udin_url, format_user_employees
 from services.mysql import query
@@ -58,6 +57,7 @@ from services.mysql.model import (
     DfEngineApiKeys,
     DfEngineChatAssistants,
     DfEngineAttachments,
+    DfEngineBubbleCompacts,
     DfEngineChatReferences,
     DfEngineChatSessions,
     DfEngineGenerations,
@@ -70,11 +70,6 @@ from services.mysql.model import (
 
 
 CHAT_GUARDRAIL_TYPES = ["prompt_injection", "nfsw", "chat_assistant"]
-TRANSFER_KNOWLEDGE_SINGLE_CALL_MAX_TOKENS = 300_000
-TRANSFER_KNOWLEDGE_CHUNK_TOKENS = 25_000
-TRANSFER_KNOWLEDGE_MAX_CHUNKS = 15
-TRANSFER_KNOWLEDGE_MAX_MESSAGE_CHARS = 6_000
-TRANSFER_KNOWLEDGE_TIMEOUT_SECONDS = 240
 
 
 class ChatAssistantsController(CoreDependencies):
@@ -578,10 +573,13 @@ class ChatAssistantsController(CoreDependencies):
             )
             guardrail_spent = guardrail_cost["total_cost"] if guardrail_cost else 0
 
-            total_spent = chat_spent + generation_spent + guardrail_spent
+            # Summaries (compaction) cost money too
+            compact_spent = await self.bubble_compact_repo.get_project_compact_cost(project["id"])
+
+            total_spent = chat_spent + generation_spent + guardrail_spent + compact_spent
             logging.info(
                 f"{log_prefix} cost spent on project: chat={chat_spent} generation={generation_spent} "
-                f"guardrail={guardrail_spent} total={total_spent}"
+                f"guardrail={guardrail_spent} compact={compact_spent} total={total_spent}"
             )
 
             # Project must still be within its cost limit
@@ -1348,10 +1346,13 @@ class ChatAssistantsController(CoreDependencies):
             )
             guardrail_spent = guardrail_cost["total_cost"] if guardrail_cost else 0
 
-            total_spent = chat_spent + generation_spent + guardrail_spent
+            # Summaries (compaction) cost money too
+            compact_spent = await self.bubble_compact_repo.get_project_compact_cost(project["id"])
+
+            total_spent = chat_spent + generation_spent + guardrail_spent + compact_spent
             logging.info(
                 f"{log_prefix} cost spent on project: chat={chat_spent} generation={generation_spent} "
-                f"guardrail={guardrail_spent} total={total_spent}"
+                f"guardrail={guardrail_spent} compact={compact_spent} total={total_spent}"
             )
 
             # Project must still be within its cost limit
@@ -1994,10 +1995,13 @@ class ChatAssistantsController(CoreDependencies):
             )
             guardrail_spent = guardrail_cost["total_cost"] if guardrail_cost else 0
 
-            total_spent = chat_spent + generation_spent + guardrail_spent
+            # Summaries (compaction) cost money too
+            compact_spent = await self.bubble_compact_repo.get_project_compact_cost(project["id"])
+
+            total_spent = chat_spent + generation_spent + guardrail_spent + compact_spent
             logging.info(
                 f"{log_prefix} cost spent on project: chat={chat_spent} generation={generation_spent} "
-                f"guardrail={guardrail_spent} total={total_spent}"
+                f"guardrail={guardrail_spent} compact={compact_spent} total={total_spent}"
             )
 
             # Project must still be within its cost limit
@@ -2147,7 +2151,12 @@ class ChatAssistantsController(CoreDependencies):
         "/chat-assistants/{session_uid}/transfer-knowledge",
         summary="Transfer a chat's knowledge into a new session.",
         description=(
-            "Starts a new chat session that carries on from this one, for a chat that is close to its message limit. It only opens once the chat holds at least 80% of the maximum number of messages; before that it answers 422 with `current_total_message`, `minimum_allowed_total_message` and `max_total_message`. The assistant summarises the conversation (in one call when it fits the model, otherwise in several), and the summary is stored as a system message of the new session, so the new chat starts from it. The new session also keeps this chat's system prompts and settings. Prompt guardrails are not run. Returns the new session `uid` right away; a `chat-response` push on the new session announces when the summary is ready (or that it failed, in which case the new session is archived). Only the session's creator can do this."
+            "Starts a new chat session that carries on from this one, for a chat that reached its message limit. "
+            "It only opens once the chat holds the maximum number of successful messages and its latest summary is "
+            "ready; before that it answers 422. Nothing is summarised here (the chat is compacted while it is used): "
+            "the new session gets a copy of the latest summary, this chat's system prompts (rules, enhance prompt "
+            "guidelines, prompt templates) and its params. No guardrail runs and nothing is queued. Returns the new "
+            "session `uid`, ready to continue right away. Only the session's creator can do this."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -2155,11 +2164,6 @@ class ChatAssistantsController(CoreDependencies):
     )
     async def chat_assistants_with_session_uid_to_transfer_knowledge(self, session_uid: UUID = Path(...)) -> Response:
         response = Response()
-        limit_api_key = None
-        assistant_model = None
-        global_project_settings = None
-        project_setting = None
-        project_api_key = None
         log_prefix = f"[chat-assistant:transfer] user={self.user['user_id']} session={session_uid}"
         try:
             session = await self.chat_session_repo.get_chat_session(
@@ -2167,11 +2171,11 @@ class ChatAssistantsController(CoreDependencies):
                 options=(
                     load_only(
                         DfEngineChatSessions.id,  # type: ignore
-                        DfEngineChatSessions.uid,  # type: ignore
                         DfEngineChatSessions.topic,  # type: ignore
                         DfEngineChatSessions.created_by,  # type: ignore
                         DfEngineChatSessions.project_id,  # type: ignore
                         DfEngineChatSessions.menu_id,  # type: ignore
+                        DfEngineChatSessions.params,  # type: ignore
                         DfEngineChatSessions.is_compacting,  # type: ignore
                     ),
                     selectinload(DfEngineChatSessions.chat_assistants).options(  # type: ignore
@@ -2180,6 +2184,9 @@ class ChatAssistantsController(CoreDependencies):
                             DfEngineChatAssistants.role,  # type: ignore
                             DfEngineChatAssistants.content,  # type: ignore
                             DfEngineChatAssistants.status_code,  # type: ignore
+                            DfEngineChatAssistants.model_id,  # type: ignore
+                            DfEngineChatAssistants.apikeyable_id,  # type: ignore
+                            DfEngineChatAssistants.apikeyable_type,  # type: ignore
                         ),
                     ),
                 ),
@@ -2201,6 +2208,18 @@ class ChatAssistantsController(CoreDependencies):
             if not chat_assistant_settings or not chat_assistant_settings["value"]:
                 logging.warning(f"{log_prefix} chat_assistant_settings is not configured in admin settings")
                 raise DataValidationError(message="chat_assistant_settings_not_configured")
+            latest = await self.bubble_compact_repo.get_latest_bubble_compact(
+                session["id"],
+                columns=(
+                    DfEngineBubbleCompacts.role,
+                    DfEngineBubbleCompacts.content,
+                    DfEngineBubbleCompacts.apikeyable_id,
+                    DfEngineBubbleCompacts.apikeyable_type,
+                    DfEngineBubbleCompacts.model_id,
+                    DfEngineBubbleCompacts.estimated_completion_token,
+                    DfEngineBubbleCompacts.actual_completion_token,
+                ),
+            )
             total_success = sum(
                 1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
             )
@@ -2208,295 +2227,28 @@ class ChatAssistantsController(CoreDependencies):
                 total_success=total_success,
                 max_messages=chat_assistant_settings["value"]["max_chat_messages"],
                 is_compacting=session["is_compacting"],
-                has_summary=await get_latest_compact(self.db, session["id"]) is not None,
+                has_summary=latest is not None,
             )
 
-            # Same project / key / cost checks as continue (no guardrail: a transfer never runs one)
-            # Load admin settings (assistant model, global class limits)
-            admin_settings = await self.admin_repo.get_setting(
-                filters=(
-                    DfEngineSettings.key.in_(  # type: ignore
-                        ["assistant_model", "project_class_limitations"]
-                    ),
-                ),
-                fetch_one=False,
-            )
-            for setting in admin_settings:
-                if setting["key"] == "assistant_model":
-                    assistant_model = setting["value"]
-                if setting["key"] == "project_class_limitations":
-                    global_project_settings = setting["value"]
-
-            # Assistant model must be configured
-            if not assistant_model:
-                logging.warning(f"{log_prefix} assistant_model is not configured in admin settings")
-                raise DataValidationError(message="default_model_not_configured", context={"model": "assistant"})
-
-            # Load project with its PICs, their main API keys, and approved transfers
-            project = await self.project_repo.get_project(
-                filters=(Projects.id == session["project_id"],),
-                columns=(Projects,),
-                options=(
-                    load_only(Projects.id, Projects.status, Projects.project_class_id),  # type: ignore
-                    selectinload(Projects.project_setting).load_only(  # type: ignore
-                        DfEngineProjectSettings.token_usage_limit,  # type: ignore
-                        DfEngineProjectSettings.token_limit_threshold,  # type: ignore
-                    ),
-                    selectinload(Projects.project_person_in_charges)  # type: ignore
-                    .load_only(
-                        ProjectPersonInCharges.pic_id,  # type: ignore
-                        ProjectPersonInCharges.is_lead,  # type: ignore
-                    )
-                    .selectinload(ProjectPersonInCharges.pic)  # type: ignore
-                    .load_only(Employees.boss_id, Employees.nickname)  # type: ignore
-                    .selectinload(
-                        Employees.api_keys.and_(DfEngineApiKeys.is_main.is_(True))  # type: ignore
-                    )
-                    .load_only(
-                        DfEngineApiKeys.employee_id,  # type: ignore
-                        DfEngineApiKeys.key,  # type: ignore
-                    ),
-                    selectinload(
-                        Projects.transfer_team_members.and_(TransferTeamMembers.status == 2)  # type: ignore
-                    ).load_only(
-                        TransferTeamMembers.employee_id,  # type: ignore
-                        TransferTeamMembers.requested_by,  # type: ignore
-                    ),
-                ),
-            )
-
-            logging.info(
-                f"{log_prefix} project loaded: id={project['id']} status={project['status']} "
-                f"class_id={project['project_class_id']} "
-                f"pics={len(project['project_person_in_charges'])} "
-                f"approved_transfers={len(project['transfer_team_members'])}"
-            )
-
-            # Project must have a class (drives the token limit)
-            if not project["project_class_id"]:
-                logging.warning(f"{log_prefix} project has no project class")
-                raise DataValidationError(message="project_class_not_assigned")
-
-            # Project must be ongoing
-            if project["status"] != PROJECT_STATUS_ONGOING:
-                logging.warning(f"{log_prefix} project status={project['status']} is not ongoing")
-                raise DataValidationError(
-                    message="project_action_requires_ongoing",
-                    context={"action": "Chat assistant"},
-                )
-
-            # Project must have at least one PIC
-            if not project["project_person_in_charges"]:
-                logging.warning(f"{log_prefix} project has no PIC")
-                raise DataValidationError(message="project_pic_not_assigned")
-
-            # Project must have exactly one lead
-            project_leads = [pic for pic in project["project_person_in_charges"] if pic["is_lead"]]
-            if not project_leads:
-                logging.warning(f"{log_prefix} project has no lead PIC")
-                raise DataValidationError(message="project_lead_not_assigned")
-
-            if len(project_leads) > 1:
-                logging.warning(
-                    f"{log_prefix} project has {len(project_leads)} leads: "
-                    f"pic_ids={[lead['pic_id'] for lead in project_leads]}"
-                )
-                raise DataValidationError(
-                    message="project_lead_multiple",
-                    context={"total_lead": len(project_leads)},
-                )
-
-            # Lead must have exactly one main API key
-            project_lead = project_leads[0]
-            lead_pic = project_lead["pic"]
-            if not lead_pic["api_keys"]:
-                logging.warning(
-                    f"{log_prefix} lead pic_id={lead_pic['id']} ({lead_pic['nickname']}) has no main API key"
-                )
-                raise DataValidationError(
-                    message="project_lead_api_key_not_found",
-                    context={"nickname": lead_pic["nickname"]},
-                )
-
-            if len(lead_pic["api_keys"]) > 1:
-                logging.warning(
-                    f"{log_prefix} lead pic_id={lead_pic['id']} ({lead_pic['nickname']}) has "
-                    f"{len(lead_pic['api_keys'])} main API keys"
-                )
-                raise DataValidationError(
-                    message="project_lead_api_key_multiple",
-                    context={"nickname": lead_pic["nickname"], "total_key": len(lead_pic["api_keys"])},
-                )
-
-            # Main API key per PIC, keyed by employee id
-            pic_api_keys = {
-                pic["pic_id"]: pic["pic"]["api_keys"][0]
-                for pic in project["project_person_in_charges"]
-                if pic["pic"]["api_keys"]
-            }
-            lead_api_key = lead_pic["api_keys"][0]
-            logging.info(
-                f"{log_prefix} lead resolved: pic_id={lead_pic['id']} ({lead_pic['nickname']}) "
-                f"lead_key_owner={lead_api_key['employee_id']} pics_with_key={list(pic_api_keys.keys())}"
-            )
-
-            # Token limit: project setting first, else the global limit of the project class
-            project_setting = project["project_setting"]
-            if project_setting:
-                limit_api_key = project_setting["token_usage_limit"] * project_setting["token_limit_threshold"]
-                limit_source = "project_setting"
-            else:
-                if not global_project_settings:
-                    logging.warning(f"{log_prefix} no project setting and no global project class limitations")
-                    raise DataValidationError(message="global_project_setting_not_configured")
-                for setting in global_project_settings:
-                    if setting["id"] == project["project_class_id"]:
-                        limit_api_key = setting["token_usage_limit"] * setting["token_limit_threshold"]
-                        break
-                else:
-                    logging.warning(f"{log_prefix} no global limit for project_class_id={project['project_class_id']}")
-                    raise DataValidationError(message="project_class_limitation_not_found")
-                limit_source = f"global_class_{project['project_class_id']}"
-            logging.info(f"{log_prefix} token limit={limit_api_key} source={limit_source}")
-
-            # There must be something to summarise: at least one answered message
-            transcript_blocks = build_transcript(history_rows, TRANSFER_KNOWLEDGE_MAX_MESSAGE_CHARS)
-            if not transcript_blocks:
-                raise DataValidationError(message="chat_assistant_nothing_to_transfer")
-
-            # Load the current user with their employee
-            get_user = await self.user_repo.get_user(
-                filters=(Users.id == self.user["user_id"],),
-                columns=(Users,),
-                options=(
-                    load_only(Users.id),  # type: ignore
-                    selectinload(Users.employees).load_only(Employees.boss_id),  # type: ignore
-                ),
-            )
-
-            # User must be registered as an employee
-            if not get_user["employees"]:
-                logging.warning(f"{log_prefix} user has no linked employee")
-                raise DataValidationError(message="employee_not_found")
-
-            employee_id = get_user["employees"]["id"]
-            boss_id = get_user["employees"]["boss_id"]
-
-            # Own key: the user is a PIC on this project (e.g. PM or Director)
-            key_source = "own"
-            project_api_key = pic_api_keys.get(employee_id)
-
-            # Transferred: the user was moved into this project, so use the requester's key
-            if not project_api_key:
-                requested_by_map = {
-                    member["employee_id"]: member["requested_by"] for member in project["transfer_team_members"]
-                }
-                if employee_id in requested_by_map:
-                    project_api_key = pic_api_keys.get(requested_by_map[employee_id])
-                    key_source = f"transfer_requester_{requested_by_map[employee_id]}"
-
-            # Boss: use the user's direct boss's key
-            if not project_api_key and boss_id:
-                project_api_key = pic_api_keys.get(boss_id)
-                key_source = f"boss_{boss_id}"
-
-            # Lead: use the project lead's key as the final fallback
-            if not project_api_key:
-                project_api_key = lead_api_key
-                key_source = f"lead_{lead_pic['id']}"
-
-            logging.info(
-                f"{log_prefix} api key resolved: employee_id={employee_id} boss_id={boss_id} "
-                f"source={key_source} key_owner={project_api_key['employee_id']}"
-            )
-
-            # Chat cost already spent on this project
-            chat_cost = await self.chat_assistant_repo.get_chat_assistant(
-                columns=(
-                    DfEngineChatSessions.project_id,
-                    func.coalesce(func.sum(DfEngineChatAssistants.cost), 0).label("total_cost"),
-                ),
-                joins=((DfEngineChatSessions, DfEngineChatSessions.id == DfEngineChatAssistants.session_id),),
-                filters=(DfEngineChatSessions.project_id == project["id"],),
-                group_by=(DfEngineChatSessions.project_id,),
-                raise_if_null=False,
-            )
-            chat_spent = chat_cost["total_cost"] if chat_cost else 0
-
-            # Generation cost already spent on this project
-            generation_cost = await self.generation_repo.get_generation(
-                columns=(
-                    DfEngineGenerations.project_id,
-                    func.coalesce(func.sum(DfEngineGenerations.cost), 0).label("total_cost"),
-                ),
-                filters=(DfEngineGenerations.project_id == project["id"],),
-                group_by=(DfEngineGenerations.project_id,),
-                raise_if_null=False,
-            )
-            generation_spent = generation_cost["total_cost"] if generation_cost else 0
-
-            # Guardrail cost already spent on this project (a validation belongs to a chat message, which belongs to a session)
-            guardrail_cost = await self.guardrail_validation_repo.get_guardrail_validation(
-                columns=(
-                    DfEngineChatSessions.project_id,
-                    func.coalesce(func.sum(DfEngineGuardrailValidations.cost), 0).label("total_cost"),
-                ),
-                joins=(
-                    (
-                        DfEngineChatAssistants,
-                        and_(
-                            DfEngineChatAssistants.id == DfEngineGuardrailValidations.sourceable_id,  # type: ignore
-                            DfEngineGuardrailValidations.sourceable_type == DfEngineChatAssistants.__name__,  # type: ignore
-                        ),
-                    ),
-                    (DfEngineChatSessions, DfEngineChatSessions.id == DfEngineChatAssistants.session_id),
-                ),
-                filters=(DfEngineChatSessions.project_id == project["id"],),
-                group_by=(DfEngineChatSessions.project_id,),
-                raise_if_null=False,
-            )
-            guardrail_spent = guardrail_cost["total_cost"] if guardrail_cost else 0
-
-            total_spent = chat_spent + generation_spent + guardrail_spent
-            logging.info(
-                f"{log_prefix} cost spent on project: chat={chat_spent} generation={generation_spent} "
-                f"guardrail={guardrail_spent} total={total_spent}"
-            )
-
-            # Project must still be within its cost limit
-            if total_spent > limit_api_key:
-                logging.warning(
-                    f"{log_prefix} cost limit exceeded: spent={total_spent} limit={limit_api_key} source={limit_source}"
-                )
-                raise DataValidationError(
-                    message="project_cost_limit_exceeded",
-                    context={
-                        "action": "chat assistant",
-                        "spent": f"${total_spent:.2f}",
-                        "limit": f"${limit_api_key:.2f}",
-                    },
-                )
-
-            # Create the new session: same project, menu, feature and topic
+            # The new session: same project, menu, topic and params. No model call runs here, so no cost is added
             new_session = DfEngineChatSessions(
                 topic=session["topic"],
                 menu_id=session["menu_id"],
                 project_id=session["project_id"],
                 created_by=self.user["user_id"],
+                params=session["params"],
             )
             self.db.add(new_session)
             await self.db.flush()
-            new_session_uid = new_session.uid
-            logging.info(f"{log_prefix} new session created: uid={new_session_uid}")
 
-            # The new chat keeps the old one's system prompts (rules, feature prompts, params), in order
+            # The old chat's system prompts, in order
             system_chats = [
                 DfEngineChatAssistants(
                     session_id=new_session.id,
                     role="system",
-                    model_id=assistant_model["id"],
-                    apikeyable_id=project_api_key["id"],
-                    apikeyable_type=DfEngineApiKeys.__name__,
+                    model_id=row["model_id"],
+                    apikeyable_id=row["apikeyable_id"],
+                    apikeyable_type=row["apikeyable_type"],
                     content=row["content"],
                 )
                 for row in history_rows
@@ -2505,26 +2257,22 @@ class ChatAssistantsController(CoreDependencies):
             self.db.add_all(system_chats)
             await self.db.flush()
 
-            rmq_message = {
-                "type": "transfer_knowledge",
-                "lang": current_lang.get(),
-                "user_id": self.user["user_id"],
-                "api_key": project_api_key,
-                "model": assistant_model,
-                "project_id": project["id"],
-                "menu_id": session["menu_id"],
-                "session_id": new_session.id,
-                "session_uid": new_session_uid,
-                "from_session_uid": str(session_uid),
-                "transcript_blocks": transcript_blocks,
-                "single_call_max_tokens": TRANSFER_KNOWLEDGE_SINGLE_CALL_MAX_TOKENS,
-                "chunk_tokens": TRANSFER_KNOWLEDGE_CHUNK_TOKENS,
-                "max_chunks": TRANSFER_KNOWLEDGE_MAX_CHUNKS,
-                "timeout_seconds": TRANSFER_KNOWLEDGE_TIMEOUT_SECONDS,
-            }
+            # The latest summary, copied: rows written after the last system row are the ones sent after it
+            last_row_id = system_chats[-1].id if system_chats else 0
+            self.bubble_compact_repo.create(
+                [
+                    {
+                        **latest,
+                        "session_id": new_session.id,
+                        "type": COMPACT_TRANSFER,
+                        "triggered_by": last_row_id,
+                        "latest_row_id": last_row_id,
+                    }
+                ]
+            )
             await self.db.commit()
-            await publish_message(rmq_message)
-            response.data = new_session_uid
+            logging.info(f"{log_prefix} new session created: uid={new_session.uid} system_rows={len(system_chats)}")
+            response.data = new_session.uid
         except BaseError:
             raise
         except Exception:

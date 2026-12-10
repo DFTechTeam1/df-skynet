@@ -34,7 +34,7 @@ async def test_yes_stores_guidelines_and_the_user_bubble_and_publishes(
     user's yes closes the sent messages without being stored, and the worker is told it is a generate-prompt call."""
     await chat_settings()
     session, rows = _asked_chat(chat_ctx, user_id)
-    file = attach_upload(rows[0], user_id, chat_ctx.project_id)
+    attach_upload(rows[0], user_id, chat_ctx.project_id)
     resp = await _post(authed_client, session)
     assert resp.status_code == 200, resp.text
     yes_uid = resp.json()["data"]
@@ -60,14 +60,11 @@ async def test_yes_stores_guidelines_and_the_user_bubble_and_publishes(
     assert GENERATE_PROMPT_INSTRUCTION.strip() not in [r.content for r in stored]
 
     message = chat_calls.published[0]
-    assert message["type"] == "chat_assistant" and message["generate_prompt"] is True
+    assert message["generate_prompt"] is True
     assert message["chat_id"] == stored[-1].id
-    assert {a["uid"] for a in message["all_attachments"]} == {file.uid}
-    *_, yes_turn, instruction = message["content"]
+    yes_turn, instruction = message["chat_assistants"]
     assert yes_turn["role"] == "user" and yes_turn["content"][0]["text"] == "Yes, write it"
     assert instruction["role"] == "user" and instruction["content"][0]["text"] == GENERATE_PROMPT_INSTRUCTION.strip()
-    sent_system = [m["content"][0]["text"] for m in message["content"] if m["role"] == "system"]
-    assert sent_system[len(sent_system) - len(guidelines) :] == guidelines
 
 
 @pytest.mark.asyncio
@@ -80,7 +77,7 @@ async def test_without_the_flag_nothing_changes(
     resp = await _post(authed_client, session, generate_prompt=False, content="not yet")
     assert resp.status_code == 200, resp.text
     message = chat_calls.published[0]
-    assert message["generate_prompt"] is False and message["content"][-1]["content"][0]["text"] == "not yet"
+    assert message["generate_prompt"] is False and message["chat_assistants"][-1]["content"][0]["text"] == "not yet"
     system_rows = (
         (
             await db_session.execute(
@@ -322,7 +319,7 @@ async def test_continue_generate_prompt_resolves_an_api_key_for_every_kind_of_me
 async def test_continue_generate_prompt_answers_500_when_the_publish_fails(
     authed_client, chat_ctx, chat_settings, chat_features, user_id, chat_calls, monkeypatch
 ):
-    async def boom(message):
+    async def boom(message, queue_name=None):
         raise RuntimeError("queue down")
 
     monkeypatch.setattr("apps.controller.chat_assistants.publish_message", boom)

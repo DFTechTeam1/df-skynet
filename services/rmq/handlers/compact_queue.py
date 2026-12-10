@@ -1,10 +1,3 @@
-"""The compact queue: one message = one compaction request for a chat session.
-
-PRE   published by the endpoint with the full chat payload. Compacts the rows before the new message, then hands the
-      payload over to the chat queue, so the answer sees the fresh summary.
-POST  published by the chat consumer after the reply is saved. Compacts up to that reply; nothing follows.
-"""
-
 from typing import Any
 from log import logging
 from services.mysql import make_session
@@ -52,7 +45,7 @@ async def handle_compact(payload: dict[str, Any]) -> None:
 
 def build_post_compact_payload(payload: dict[str, Any], reply_id: int) -> dict[str, Any]:
     """Only what a compaction needs; the chat messages stay behind."""
-    keys = ("lang", "user_id", "api_key", "session_id", "session_uid", "chat_id")
+    keys = ("lang", "user_id", "api_key", "model", "session_id", "session_uid", "chat_id")
     return {**{key: payload[key] for key in keys}, "compact_type": COMPACT_POST, "reply_id": reply_id}
 
 

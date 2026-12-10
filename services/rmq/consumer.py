@@ -1,9 +1,3 @@
-"""Queue workers. Run one per container: `python -m services.rmq.consumer chat` or `... compact`.
-
-chat     chat_assistant_queue: prompt guardrail, chat answer, resend (prefetch CHAT_CONSUMER_PREFETCH)
-compact  chat_compact_queue: PRE and POST compaction (prefetch COMPACT_CONSUMER_PREFETCH)
-"""
-
 import json
 import asyncio
 import sys

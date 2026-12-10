@@ -740,7 +740,7 @@ def chat_calls(monkeypatch):
     """Replaces the RabbitMQ publish and the `chat-insertion` push of the chat controller; records both in order."""
     calls = SimpleNamespace(events=[], published=[], insertions=[])
 
-    async def publish(message):
+    async def publish(message, queue_name=None):
         calls.events.append("publish")
         calls.published.append(message)
 

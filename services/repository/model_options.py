@@ -83,6 +83,9 @@ class ModelOptionRepository(BaseRepository):
                 DfEngineModelOptions.knowledge_cutoff < date(year + 1, 1, 1),  # type: ignore
                 context_length > max_completion_tokens,
                 outputs_text_only,
+                DfEngineModelOptions.name.ilike("%deepseek%"),  # type: ignore
+                DfEngineModelOptions.name.not_ilike("%(batch)%"),  # type: ignore
+                func.json_contains(DfEngineModelOptions.supported_parameters, '"response_format"') == 1,
             ),
             order_by=(context_length.asc(),),
             raise_if_null=raise_if_null,

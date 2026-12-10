@@ -1,7 +1,3 @@
-"""Compacting of one chat session: the rows after the latest summary are folded into a new summary row
-(df_engine_bubble_compacts). This file holds the shared steps and the single compaction; chunk_compact.py loops over
-several chunks with the same steps."""
-
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -44,16 +40,14 @@ class CompactPlan:
 
 
 async def get_latest_compact(db: AsyncSession, session_id: int) -> Optional[dict[str, Any]]:
-    return await BubbleCompactRepository(db).get_bubble_compact(
+    return await BubbleCompactRepository(db).get_latest_bubble_compact(
+        session_id,
         columns=(
             DfEngineBubbleCompacts.content,
             DfEngineBubbleCompacts.latest_row_id,
             DfEngineBubbleCompacts.estimated_completion_token,
             DfEngineBubbleCompacts.actual_completion_token,
         ),
-        filters=(DfEngineBubbleCompacts.session_id == session_id,),
-        order_by=(DfEngineBubbleCompacts.id.desc(),),
-        raise_if_null=False,
     )
 
 
@@ -130,7 +124,7 @@ async def compacting_progress(db: AsyncSession, payload: dict[str, Any]) -> Asyn
     A failure is logged and swallowed (status failed): chat answering goes on, and the next run compacts again.
     The chat itself is already claimed by the caller (claim_compacting)."""
     session_uid = payload["session_uid"]
-    send_compacting_session("on-progress", session_uid, COMPACT_PROGRESS_START)
+    send_compacting_session("on_progress", session_uid, COMPACT_PROGRESS_START)
     status = "failed"
     try:
         yield
@@ -140,6 +134,23 @@ async def compacting_progress(db: AsyncSession, payload: dict[str, Any]) -> Asyn
         await db.rollback()  # chunks already committed stay
     finally:
         send_compacting_session(status, session_uid, COMPACT_PROGRESS_END)  # type: ignore
+
+
+async def prompt_price(db: AsyncSession, model: Optional[dict[str, Any]]) -> Decimal:
+    """USD per input token of the chat model, 0 when it has no usable price (the estimate is then 0, nothing fails)."""
+    pricing = (
+        await ModelOptionRepository(db).get_model(
+            columns=(DfEngineModelOptions.pricing,),
+            filters=(DfEngineModelOptions.id == (model or {}).get("id"),),
+            raise_if_null=False,
+        )
+        or {}
+    )
+    try:
+        return Decimal(str(pricing["prompt"]))
+    except (KeyError, TypeError, ArithmeticError):
+        logging.warning("compacting: no usable prompt price for chat model=%s", (model or {}).get("id"))
+        return Decimal("0")
 
 
 async def compact_rows(
@@ -152,7 +163,8 @@ async def compact_rows(
 ) -> str:
     """One call: `summary` (the one so far) + `rows` -> a new summary, stored and committed. Returns the new summary."""
     started = time.perf_counter()
-    messages = [Message.build("system", COMPACT_INSTRUCTION.strip()).to_payload()]
+    price = await prompt_price(db, payload.get("model"))
+    messages = [Message.build("system", COMPACT_INSTRUCTION.format(prompt_price=f"{price:f}").strip()).to_payload()]
     if summary:
         messages.append(Message.build("system", PREVIOUS_SUMMARY_PREFIX + summary).to_payload())
     messages.append(Message.build("user", "\n\n".join(build_transcript(rows))).to_payload())
@@ -168,7 +180,8 @@ async def compact_rows(
     body = response.json()
     if "error" in body:
         raise RuntimeError(f"compact call failed: {body['error']}")
-    new_summary = body["choices"][0]["message"]["content"]["summary"]
+    reply = TransferKnowledgeResponse.model_validate(body["choices"][0]["message"]["content"])
+    new_summary = reply.summary
     usage = body.get("usage") or {}
 
     compact = DfEngineBubbleCompacts(
@@ -185,6 +198,7 @@ async def compact_rows(
         estimated_completion_token=estimate_completion_token(new_summary),
         actual_completion_token=usage.get("completion_tokens", 0),
         cost=Decimal(str(usage.get("cost", 0))),
+        estimated_full_history_cost=Decimal(str(reply.estimated_full_history_cost)),
         exchange_rate=await db.run_sync(get_usd_rate),
         duration_ms=Decimal(str(round((time.perf_counter() - started) * 1000, 6))),
     )

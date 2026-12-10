@@ -25,4 +25,5 @@ class DfEngineBubbleCompactsFactory(SQLAlchemyModelFactory):
     actual_completion_token = 0
     accuracy_completion_token = 0
     cost = 0
+    estimated_full_history_cost = 0
     exchange_rate = 0

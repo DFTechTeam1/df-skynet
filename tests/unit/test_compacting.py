@@ -43,6 +43,7 @@ def test_small_delta_is_one_chunk():
 
 
 import pytest
+from unittest.mock import AsyncMock
 from error import DataValidationError
 from services.compacting import check_transfer_allowed
 
@@ -108,7 +109,7 @@ def _run_progress(monkeypatch, body):
 
 def test_progress_opens_and_closes_the_bar_on_success(monkeypatch):
     _, pushes = _run_progress(monkeypatch, lambda: None)
-    assert pushes == [("on-progress", "u", 0), ("success", "u", 100)]
+    assert pushes == [("on_progress", "u", 0), ("success", "u", 100)]
 
 
 def test_progress_reports_failed_and_rolls_back_when_the_body_raises(monkeypatch):
@@ -117,7 +118,7 @@ def test_progress_reports_failed_and_rolls_back_when_the_body_raises(monkeypatch
 
     db, pushes = _run_progress(monkeypatch, boom)
     assert db.rolled_back
-    assert pushes == [("on-progress", "u", 0), ("failed", "u", 100)]
+    assert pushes == [("on_progress", "u", 0), ("failed", "u", 100)]
 
 
 def test_claim_selects_the_chat_for_update_and_takes_it():
@@ -166,6 +167,7 @@ def test_post_compact_payload_carries_only_what_a_compaction_needs():
         "session_id": 7,
         "session_uid": "u",
         "chat_id": 10,
+        "model": {"id": 1},
         "compact_type": "POST",
         "reply_id": 11,
     }
@@ -202,16 +204,10 @@ def test_post_compacts_up_to_the_reply_and_hands_nothing_over(monkeypatch):
 
 
 def test_a_taken_chat_skips_planning_and_never_touches_the_flag(monkeypatch):
-    calls = []
-
     async def taken(db, session_id):
         return False
 
-    async def plan(*args):
-        calls.append("plan")
-
-    async def release(*args):
-        calls.append("release")
+    must_not_run = AsyncMock()
 
     class FakeSession:
         async def __aenter__(self):
@@ -221,11 +217,11 @@ def test_a_taken_chat_skips_planning_and_never_touches_the_flag(monkeypatch):
             return None
 
     monkeypatch.setattr(compact_queue, "claim_compacting", taken)
-    monkeypatch.setattr(compact_queue, "plan_compact", plan)
-    monkeypatch.setattr(compact_queue, "set_compacting", release)
+    monkeypatch.setattr(compact_queue, "plan_compact", must_not_run)
+    monkeypatch.setattr(compact_queue, "set_compacting", must_not_run)
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     asyncio.run(compact_queue.compact_if_needed({"session_id": 1}, 5, "POST"))
-    assert calls == []
+    must_not_run.assert_not_awaited()
 
 
 def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
@@ -271,33 +267,13 @@ def test_a_repeated_system_message_is_sent_once_in_first_seen_order():
 
 
 def test_the_output_cap_is_read_from_the_model_top_provider(monkeypatch):
-    class FakeRepo:
-        def __init__(self, db):
-            pass
-
-        async def get_model(self, **kwargs):
-            # one requested column: the repository returns the value itself, not a row
-            return {"context_length": 1000000, "max_completion_tokens": 64000}
-
-    monkeypatch.setattr(chat_assistant, "ModelOptionRepository", FakeRepo)
-    monkeypatch.setattr(
-        chat_assistant.chat_assistants_module if hasattr(chat_assistant, "chat_assistants_module") else chat_assistant,
-        "default_max_completion_tokens",
-        lambda context, maximum: 64000,
-    )
-    assert asyncio.run(chat_assistant.max_completion_tokens_of(object(), 330)) == 64000
+    monkeypatch.setattr(chat_assistant, "default_max_completion_tokens", lambda context, maximum: 64000)
+    assert chat_assistant.max_completion_tokens_of({"context_length": 1000000, "max_completion_tokens": 64000}) == 64000
 
 
-def test_no_output_cap_when_the_model_reports_no_context(monkeypatch):
-    class FakeRepo:
-        def __init__(self, db):
-            pass
-
-        async def get_model(self, **kwargs):
-            return None
-
-    monkeypatch.setattr(chat_assistant, "ModelOptionRepository", FakeRepo)
-    assert asyncio.run(chat_assistant.max_completion_tokens_of(object(), 330)) is None
+def test_no_output_cap_when_the_model_reports_no_context():
+    assert chat_assistant.max_completion_tokens_of(None) is None
+    assert chat_assistant.max_completion_tokens_of({}) is None
 
 
 from services.compacting import build_params_prompt
@@ -465,3 +441,122 @@ def test_the_new_error_messages_exist_in_both_languages():
     for messages in (EnMessages, IdMessages):
         source = inspect.getsource(messages)
         assert '"chat_session_create_failed"' in source and '"chat_message_save_failed"' in source
+
+
+# --- full history cost estimate -------------------------------------------------------------------------------------
+import json
+from decimal import Decimal
+from pydantic import ValidationError
+from schemas.format.openrouter import TransferKnowledgeResponse
+from static.variables.chat_assistant import COMPACT_INSTRUCTION
+
+
+def test_the_cost_estimate_defaults_to_zero_and_the_summary_stays_required():
+    assert TransferKnowledgeResponse.model_validate({"summary": "s"}).estimated_full_history_cost == 0
+    assert (
+        TransferKnowledgeResponse.model_validate(
+            {"summary": "s", "estimated_full_history_cost": 0.5}
+        ).estimated_full_history_cost
+        == 0.5
+    )
+    with pytest.raises(ValidationError):
+        TransferKnowledgeResponse.model_validate({"estimated_full_history_cost": 1})
+    with pytest.raises(ValidationError):
+        TransferKnowledgeResponse.model_validate({"summary": "s", "estimated_full_history_cost": -1})
+
+
+def test_the_instruction_has_the_one_price_placeholder_and_nothing_else_to_fill():
+    assert "0.0000003" in COMPACT_INSTRUCTION.format(prompt_price="0.0000003")
+
+
+@pytest.mark.parametrize(
+    "pricing, expected",
+    [
+        ({"prompt": "0.0000003", "completion": "0.000001"}, Decimal("0.0000003")),
+        ({}, 0),
+        (None, 0),
+        ({"prompt": "x"}, 0),
+    ],
+)
+def test_the_prompt_price_comes_from_the_model_and_is_zero_when_unusable(monkeypatch, pricing, expected):
+    class FakeRepo:
+        def __init__(self, db):
+            pass
+
+        async def get_model(self, **kwargs):
+            return pricing
+
+    monkeypatch.setattr(compact_bubble, "ModelOptionRepository", FakeRepo)
+    assert asyncio.run(compact_bubble.prompt_price(object(), {"id": 1})) == expected
+    assert asyncio.run(compact_bubble.prompt_price(object(), None)) == expected
+
+
+class _SaveDb:
+    def __init__(self):
+        self.added = []
+
+    def add(self, row):
+        self.added.append(row)
+
+    async def execute(self, statement):
+        return None
+
+    async def commit(self):
+        return None
+
+    async def run_sync(self, fn):
+        return 1
+
+
+def _compact(monkeypatch, content):
+    seen = {}
+
+    async def price(db, model):
+        return Decimal("0.5")
+
+    async def call(**kwargs):
+        seen["messages"] = kwargs["messages"]
+        body = {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.25, "completion_tokens": 3}}
+        return type("R", (), {"json": lambda self: body})()
+
+    monkeypatch.setattr(compact_bubble, "prompt_price", price)
+    monkeypatch.setattr(compact_bubble, "call_chat_completions", call)
+    db = _SaveDb()
+    plan = compact_bubble.CompactPlan(
+        summary=None, chunks=[], model={"id": 9, "model_id": "m"}, max_completion_tokens=10
+    )
+    payload = {"api_key": {"id": 1, "key": "k"}, "user_id": 1, "session_id": 2, "chat_id": 3, "model": {"id": 4}}
+    rows = [{"id": 5, "role": "user", "content": "hi", "status_code": 200}]
+    summary = asyncio.run(compact_bubble.compact_rows(db, payload, plan, None, rows, "PRE"))
+    return summary, db.added[0], seen["messages"]
+
+
+def test_a_compaction_saves_the_estimated_full_history_cost_and_tells_the_model_the_price(monkeypatch):
+    summary, row, messages = _compact(monkeypatch, {"summary": "short", "estimated_full_history_cost": 1.5})
+    assert summary == "short" and row.estimated_full_history_cost == Decimal("1.5")
+    assert row.cost == Decimal("0.25")  # the real cost of the summary call is a separate column
+    assert "0.5 USD per input token" in messages[0]["content"][0]["text"]
+
+
+def test_a_tiny_price_is_written_as_a_plain_decimal_not_as_scientific_notation(monkeypatch):
+    async def price(db, model):
+        return Decimal("0.0000003")
+
+    async def call(**kwargs):
+        call.text = kwargs["messages"][0]["content"][0]["text"]
+        return type("R", (), {"json": lambda self: {"choices": [{"message": {"content": {"summary": "s"}}}]}})()
+
+    monkeypatch.setattr(compact_bubble, "prompt_price", price)
+    monkeypatch.setattr(compact_bubble, "call_chat_completions", call)
+    plan = compact_bubble.CompactPlan(
+        summary=None, chunks=[], model={"id": 9, "model_id": "m"}, max_completion_tokens=10
+    )
+    payload = {"api_key": {"id": 1, "key": "k"}, "user_id": 1, "session_id": 2, "chat_id": 3}
+    rows = [{"id": 5, "role": "user", "content": "hi"}]
+    asyncio.run(compact_bubble.compact_rows(_SaveDb(), payload, plan, None, rows, "PRE"))
+    assert "0.0000003 USD per input token" in call.text and "E-7" not in call.text
+
+
+def test_a_compaction_without_an_estimate_saves_zero(monkeypatch):
+    _, row, _ = _compact(monkeypatch, {"summary": "short"})
+    assert row.estimated_full_history_cost == 0

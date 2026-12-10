@@ -14,25 +14,14 @@ from services.mysql.model import (
     DfEngineChatAssistants,
     DfEngineChatReferences,
     DfEngineChatSessions,
-    DfEngineModelOptions,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
-from services.repository.model_options import ModelOptionRepository
 from services.rmq.handlers.chat_context import build_chat_messages
 from services.pusher import send_chat_assistant, send_chat_insertion
 
 
-async def max_completion_tokens_of(db: AsyncSession, model_id: int) -> Optional[int]:
+def max_completion_tokens_of(top_provider: Optional[dict[str, Any]]) -> Optional[int]:
     """Output cap of the chat model: what is left of its context after the safety margin (None when it reports none)."""
-    # One column: the repository returns that value (the top_provider dict) itself, not a row
-    top_provider = (
-        await ModelOptionRepository(db).get_model(
-            columns=(DfEngineModelOptions.top_provider,),
-            filters=(DfEngineModelOptions.id == model_id,),
-            raise_if_null=False,
-        )
-        or {}
-    )
+    top_provider = top_provider or {}
     context_length = int(top_provider.get("context_length") or 0)
     if not context_length:
         return None
@@ -43,7 +32,8 @@ async def run_chat_assistant(payload: dict[str, Any]) -> Optional[int]:
     """Answers the user's message and returns the id of the saved assistant row (None when the answer failed)."""
     async with make_session(DB_ASYNC_URL)() as db:
         messages = await build_chat_messages(db, payload)
-        max_completion_tokens = await max_completion_tokens_of(db, payload["model"]["id"])
+
+    max_completion_tokens = max_completion_tokens_of(payload["model"].get("top_provider"))
 
     # Call the chat assistant model through OpenRouter (errors come back as a response with an "error" body)
     started = time.perf_counter()
@@ -66,8 +56,9 @@ async def run_chat_assistant(payload: dict[str, Any]) -> Optional[int]:
 
     if is_success:
         try:
-            reply = body["choices"][0]["message"]["content"]  # already parsed to a dict by call_chat_completions
-            content = reply["content"]
+            parsed = body["choices"][0]["message"]["content"]  # already parsed to a dict by call_chat_completions
+            content = parsed["content"]
+            reply = parsed  # only once it is readable: unparsed text must not reach `reply.get` below
         except (KeyError, IndexError, TypeError):
             logging.exception("chat assistant reply unreadable for chat_id=%s", payload["chat_id"])
             is_success = False
@@ -147,8 +138,9 @@ async def run_chat_assistant(payload: dict[str, Any]) -> Optional[int]:
         )
         await db.commit()
 
-    # Tell the FE over Pusher only after the commit. On failure the user's message needs its new status too
-    if not is_success:
+    # Tell the FE over Pusher only after the commit. The user's message needs its new status on a failure, and
+    # after a "yes, generate it" the earlier question has lost its button, so the FE reloads the messages
+    if not is_success or payload.get("generate_prompt"):
         send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
     send_chat_assistant("success" if is_success else "failed", payload["session_uid"], chat_assistant.uid)
     return chat_assistant.id if is_success else None

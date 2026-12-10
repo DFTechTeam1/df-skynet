@@ -36,6 +36,9 @@ class DfEngineBubbleCompacts(SQLModel, table=True):
     actual_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
     accuracy_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
     cost: Decimal = Field(default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0"))
+    estimated_full_history_cost: Decimal = Field(
+        default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0")
+    )
     exchange_rate: Decimal = Field(
         default=Decimal("0"), sa_column=Column(DECIMAL(20, 8), nullable=False, server_default="0")
     )

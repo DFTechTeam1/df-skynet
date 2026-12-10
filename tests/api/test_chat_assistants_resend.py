@@ -42,5 +42,5 @@ async def test_resend_sends_the_failed_message_files_as_media(
     session, rows = _failed_chat(chat_ctx, user_id)
     attach_upload(rows[0], user_id, chat_ctx.project_id)
     await authed_client.call("PATCH", f"/api/chat-assistants/{session.uid}/resend/{rows[0].uid}")
-    parts = chat_calls.published[0]["content"][-1]["content"]
+    parts = chat_calls.published[0]["chat_assistants"][-1]["content"]
     assert len([p for p in parts if p["type"] != "text"]) == 1
