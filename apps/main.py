@@ -21,7 +21,7 @@ from error.register import register_exception_handlers
 from middlewares.language import LanguageMiddleware
 from apps.secret import CORS_ALLOWED_ORIGINS
 from services.frame_reference_color import FRAME_COLOR_DIR
-from services.video_thumbnail import THUMBNAIL_DIR
+from services.thumbnail import THUMBNAIL_DIR
 
 app = FastAPI(title="DF-Skynet", version="1.0", docs_url=None, redoc_url=None)
 

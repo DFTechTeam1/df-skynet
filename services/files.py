@@ -10,7 +10,7 @@ from error import BaseError, DataNotFoundError, DataValidationError
 from log import logging
 from apps.secret import UDIN_API_KEY, UDIN_BASE_URL
 from config.variables import OVERRIDE_FILE_ROLES
-from services import video_thumbnail
+from services import thumbnail
 from services.api_caller import APICaller
 from services.dto import ConnectionContext
 from services.dto.asynced.admin_settings import get_admin_settings, get_folder_depth_limit
@@ -401,7 +401,7 @@ async def delete_upload_file_row(db: AsyncSession, row: DfEngineUploadFiles) -> 
     """Delete an upload file row together with the chat attachments that point at it (their chat links go with them
     through the DB cascade): the physical file is deleted on Udin too, so nothing is left to show. Its local
     thumbnail goes with it."""
-    video_thumbnail.remove(row.thumbnail)
+    thumbnail.remove(row.thumbnail)
     await db.execute(
         delete(DfEngineAttachments).where(
             DfEngineAttachments.sourceable_type == DfEngineUploadFiles.__name__,  # type: ignore
