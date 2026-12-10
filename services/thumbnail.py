@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 import time
@@ -14,6 +15,8 @@ LONG_SIDE = 480
 FRAME_SECOND = 5  # for videos longer than this
 SHORT_FRAME_SECOND = 1  # for the rest: a 5s video has no frame at second 5
 DOWNLOAD_DEADLINE = 20
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+MAX_IMAGE_PIXELS = 100_000_000  # decompression-bomb guard
 DOWNLOAD_TIMEOUT = Timeout(connect=5, read=10, write=10, pool=5)
 
 
@@ -68,15 +71,30 @@ def _frame_webp(video: str) -> bytes:
     return encoded.tobytes()
 
 
+def _image_webp(image: str) -> bytes:
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    with Image.open(image) as source:
+        source.load()
+        # ponytail: first frame only for animated files; palette/CMYK/etc. go through RGBA/RGB for WebP
+        thumb = source.convert("RGBA" if source.has_transparency_data else "RGB")
+    thumb.thumbnail((LONG_SIDE, LONG_SIDE))
+    buffer = io.BytesIO()
+    thumb.save(buffer, "WEBP", quality=80)
+    return buffer.getvalue()
+
+
 def create(storage_path: str, uid: str) -> Optional[str]:
-    """Thumbnail of one frame (see `_read_frame`) of the video at udin `storage_path`. Returns the filename to store in the
-    `thumbnail` column, or None on any failure: a missing thumbnail must never fail the video itself."""
+    """WebP thumbnail of the image, or of one frame (see `_read_frame`) of the video, at udin `storage_path`. Returns the
+    filename to store in the `thumbnail` column, or None on any failure: a missing thumbnail must never fail the file."""
     try:
         os.makedirs(THUMBNAIL_DIR, exist_ok=True)
         with tempfile.TemporaryDirectory() as workdir:
-            video = os.path.join(workdir, "video" + Path(storage_path).suffix)
-            _download(format_udin_url(storage_path), video)
-            content = _frame_webp(video)
+            suffix = Path(storage_path).suffix
+            source = os.path.join(workdir, "source" + suffix)
+            _download(format_udin_url(storage_path), source)
+            content = _frame_webp(source) if suffix.lower() in VIDEO_SUFFIXES else _image_webp(source)
         filename = f"{uid}.webp"
         target = Path(THUMBNAIL_DIR) / filename
         tmp = target.with_suffix(f".{os.getpid()}.tmp")
@@ -84,7 +102,7 @@ def create(storage_path: str, uid: str) -> Optional[str]:
         os.replace(tmp, target)
         return filename
     except Exception:
-        logging.exception(f"video thumbnail failed uid={uid}")
+        logging.exception(f"thumbnail failed uid={uid}")
         return None
 
 

@@ -8,7 +8,7 @@ from apps.secret import UDIN_API_KEY, UDIN_BASE_URL
 from log import logging
 from services.api_caller import APICaller
 from services.celery_app import celery_app
-from services import video_thumbnail
+from services import thumbnail
 from services.frame_reference_color import cleanup_generation
 from services.slack_notifier import notify_udin_upload_failed
 from services.dto import SyncedConnectionContext
@@ -38,7 +38,7 @@ from services.redis import (
 from error import DataNotFoundError
 from utils import local_time
 from services.tasks.search_sync import search_upsert
-from services.tasks.video_thumbnail import generate_video_thumbnail
+from services.tasks.thumbnail import generate_thumbnail
 from services.tasks.base import (
     GenerationStageError,
     GenerationTask,
@@ -280,14 +280,13 @@ def udin_uploader(
     # made before the generation turns `success`, so the client gets the video and its thumbnail together
     thumbnails: dict[str, str] = {}
     missing_thumbnails: list[str] = []
-    if generation.kind == GenerationKinds.video:
-        for result in saved:
-            if result.thumbnail:
-                continue
-            if filename := video_thumbnail.create(result.path, result.uid):
-                thumbnails[result.uid] = filename
-            else:
-                missing_thumbnails.append(result.uid)
+    for result in saved:
+        if result.thumbnail:
+            continue
+        if filename := thumbnail.create(result.path, result.uid):
+            thumbnails[result.uid] = filename
+        else:
+            missing_thumbnails.append(result.uid)
 
     for attempt in range(1, LOCAL_COMMIT_ATTEMPTS + 1):
         try:
@@ -357,7 +356,7 @@ def udin_uploader(
             for result_uid in result_uids:
                 search_upsert.delay("generation", result_uid)  # type: ignore
             for result_uid in missing_thumbnails:
-                generate_video_thumbnail.delay("generation", result_uid)  # type: ignore  # retried on its own
+                generate_thumbnail.delay("generation", result_uid)  # type: ignore  # retried on its own
 
             if task_uid is not None:
                 broadcast_generation_status(project_uid, task_uid, user_id, generation_uid, "success")
