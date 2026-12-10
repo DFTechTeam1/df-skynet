@@ -35,6 +35,7 @@ class ChatSession(TimezoneMeta):
     uid: str = Field(...)
     topic: str = Field(...)
     action: ChatSessionAction = Field(default_factory=ChatSessionAction)
+    is_compacting: bool = Field(False)
 
     # Excluded key
     favourited_at: Optional[str] = Field(default=None, exclude=True)

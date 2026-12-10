@@ -1,4 +1,7 @@
 import pytest
+from sqlalchemy import select, update
+from services.mysql.factory.df_engine_bubble_compacts import DfEngineBubbleCompactsFactory
+from services.mysql.model import DfEngineBubbleCompacts, DfEngineChatAssistants, DfEngineChatSessions
 from tests.helpers import make_chat_session
 
 
@@ -16,17 +19,106 @@ async def test_transfer_with_nothing_answered_is_422(authed_client, chat_ctx, ch
 
 
 @pytest.mark.asyncio
-async def test_transfer_is_allowed_for_a_short_chat_and_sends_no_insertion_push(
+async def test_transfer_of_a_chat_that_is_not_full_yet_is_422(
     authed_client, chat_ctx, chat_settings, user_id, chat_calls
 ):
-    """200 for a chat far below any message limit (no percentage rule any more); no `chat-insertion` push."""
+    """Knowledge can only be transferred once the chat reached its message limit; nothing is published."""
     await chat_settings()
     session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
     resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 200, resp.text
-    assert chat_calls.insertions == [] and chat_calls.events == ["publish"]
-    assert chat_calls.published[0]["from_session_uid"] == str(session.uid)
-    assert chat_calls.published[0]["session_uid"] == resp.json()["data"]
+    assert resp.status_code == 422 and "not full yet" in resp.text
+    assert chat_calls.insertions == [] and chat_calls.events == []
+
+
+def _full_chat(chat_ctx, user_id, model, summary=True):
+    """A chat holding 2 answered messages (the limit set by `chat_settings(max_chat_messages=2)`) behind 2 system rows."""
+    session, rows = make_chat_session(
+        chat_ctx, user_id, [("system", "rules"), ("system", "guidelines"), ("user", "hi"), ("assistant", "hello")]
+    )
+    if summary:
+        DfEngineBubbleCompactsFactory.create(
+            session_id=session.id,
+            content="the summary",
+            type="PRE",
+            triggered_by=rows[-1].id,
+            latest_row_id=rows[-1].id,
+            apikeyable_id=1,
+            apikeyable_type="DfEngineApiKeys",
+            model_id=model.id,
+            actual_completion_token=7,
+        )
+    return session, rows
+
+
+@pytest.mark.asyncio
+async def test_transfer_copies_the_system_prompts_and_the_latest_summary_without_publishing(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    """200; the new session is ready at once: same system rows, params and a copy of the summary. Nothing is queued."""
+    model = await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id, model)
+    await db_session.execute(
+        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(params={"ratio": "16:9"})  # type: ignore
+    )
+    await db_session.commit()
+    resp = await authed_client.call("POST", _url(session))
+    assert chat_calls.insertions == [] and chat_calls.events == []
+
+    new = (
+        await db_session.execute(select(DfEngineChatSessions).where(DfEngineChatSessions.uid == resp.json()["data"]))  # type: ignore
+    ).scalar_one()
+    assert (new.project_id, new.menu_id, new.params) == (session.project_id, session.menu_id, {"ratio": "16:9"})
+    rows = (
+        (
+            await db_session.execute(
+                select(DfEngineChatAssistants)
+                .where(DfEngineChatAssistants.session_id == new.id)
+                .order_by(DfEngineChatAssistants.id)  # type: ignore
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(r.role, r.content) for r in rows] == [("system", "rules"), ("system", "guidelines")]
+    compact = (
+        await db_session.execute(select(DfEngineBubbleCompacts).where(DfEngineBubbleCompacts.session_id == new.id))  # type: ignore
+    ).scalar_one()
+    assert compact.content == "the summary" and compact.type == "XFER" and compact.actual_completion_token == 7
+    assert compact.latest_row_id == rows[-1].id  # the new chat's own rows come after the copied summary
+
+
+@pytest.mark.asyncio
+async def test_transfer_of_a_full_chat_without_a_summary_is_422(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+):
+    model = await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id, model, summary=False)
+    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
+    assert resp.status_code == 422 and chat_calls.events == []
+
+
+@pytest.mark.asyncio
+async def test_transfer_while_the_chat_is_compacting_is_422(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    model = await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id, model)
+    await db_session.execute(
+        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(is_compacting=True)  # type: ignore
+    )
+    await db_session.commit()
+    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
+    assert resp.status_code == 422 and chat_calls.events == []
+
+
+@pytest.mark.asyncio
+async def test_transfer_without_chat_limits_is_422(authed_client, chat_ctx, user_id, chat_calls, db_session):
+    from tests.helpers import clear_setting_state
+
+    await clear_setting_state(db_session)
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
+    assert resp.status_code == 422 and chat_calls.events == []
 
 
 @pytest.mark.asyncio

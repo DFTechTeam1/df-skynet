@@ -3,11 +3,13 @@ from decimal import Decimal
 from typing import Any, Optional
 from uuid import uuid4
 from sqlmodel import Column, Field, Relationship, SQLModel
-from sqlalchemy import CHAR, DECIMAL, Boolean, DateTime, ForeignKey, Integer, String, Text, and_, false
-from sqlalchemy.dialects.mysql import BIGINT
+from sqlalchemy import CHAR, DECIMAL, Boolean, DateTime, ForeignKey, Integer, String, Text, and_, event, false
+from sqlalchemy.dialects.mysql import BIGINT, DOUBLE
 from sqlalchemy.orm import foreign
 from services.mysql.model.df_engine_api_key_snapshots import DfEngineApiKeySnapshots
 from services.mysql.model.df_engine_api_keys import DfEngineApiKeys
+from services.token_estimate import completion_token_accuracy, estimate_completion_token
+from services.mysql import fill_exchange_rate
 from utils import local_time
 
 
@@ -37,12 +39,21 @@ class DfEngineChatAssistants(SQLModel, table=True):
         default=False, sa_column=Column(Boolean, nullable=False, server_default=false())
     )
     will_generate_prompt: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
-    created_by: Optional[int] = Field(  # the user who wrote a `user` row; NULL for assistant/system rows
+    created_by: Optional[int] = Field(
         default=None, sa_column=Column(BIGINT(unsigned=True), ForeignKey("users.id"), nullable=True)
     )
     apikeyable_id: Optional[int] = Field(default=None, sa_column=Column(BIGINT(unsigned=True), nullable=True))
     apikeyable_type: Optional[str] = Field(default=None, sa_column=Column(String(255), nullable=True))
-    message_id: Optional[str] = Field(default=None, sa_column=Column(CHAR(36), nullable=True, unique=True))
+    prompt_tokens: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
+    estimated_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
+    actual_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
+    accuracy_completion_token: float = Field(
+        default=0, sa_column=Column(DECIMAL(12, 6, asdecimal=False), nullable=False, server_default="0")
+    )
+
+    duration_ms: Decimal = Field(
+        default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0")
+    )
 
     created_by_user: Optional["Users"] = Relationship()  # type: ignore
     chat_references: list["DfEngineChatReferences"] = Relationship()  # type: ignore
@@ -68,8 +79,39 @@ class DfEngineChatAssistants(SQLModel, table=True):
         }
     )
 
+    def compute_estimated_completion_token(self) -> None:
+        counted = self.role in ("user", "assistant")
+        self.estimated_completion_token = estimate_completion_token(self.content or "") if counted else 0
+
+    def sync_actual_completion_token(self) -> None:
+        # Only the assistant has a real count (from the response usage); user/system rows count as their estimate
+        if self.role != "assistant":
+            self.actual_completion_token = self.estimated_completion_token
+
+    def compute_accuracy_completion_token(self) -> None:
+        self.accuracy_completion_token = completion_token_accuracy(
+            self.estimated_completion_token, self.actual_completion_token or 0
+        )
+
+    def reset_prompt_tokens(self) -> None:
+        if self.role in ("user", "system"):
+            self.prompt_tokens = 0
+
     @property
     def apikeyable(self) -> Optional[Any]:
-        """The resolved `api_key`/`api_key_snapshot`, whichever `apikeyable_type` points at.
-        Requires that relationship to already be loaded (e.g. via `selectinload`)."""
         return self.api_key if self.apikeyable_type == DfEngineApiKeys.__name__ else self.api_key_snapshot
+
+
+@event.listens_for(DfEngineChatAssistants, "before_insert")
+@event.listens_for(DfEngineChatAssistants, "before_update")
+def _set_token_columns(_mapper: Any, _connection: Any, target: DfEngineChatAssistants) -> None:
+    target.reset_prompt_tokens()
+    target.compute_estimated_completion_token()
+    target.sync_actual_completion_token()
+    target.compute_accuracy_completion_token()
+
+
+@event.listens_for(DfEngineChatAssistants, "before_insert")
+@event.listens_for(DfEngineChatAssistants, "before_update")
+def _set_exchange_rate(mapper: Any, connection: Any, target: DfEngineChatAssistants) -> None:
+    fill_exchange_rate(mapper, connection, target)

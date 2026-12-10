@@ -8,6 +8,7 @@ from services.mysql import get_db
 from services.redis import CacheKeys, get_redis
 from sqlalchemy.ext.asyncio import AsyncSession
 from redis.asyncio import Redis
+from services.repository.bubble_compacts import BubbleCompactRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.chat_sessions import ChatSessionRepository
 from services.repository.currencies import CurrencyRepository
@@ -52,6 +53,10 @@ class CoreDependencies(ApiController):
     @cached_property
     def user_repo(self) -> UserRepository:
         return UserRepository(self.db)
+
+    @cached_property
+    def bubble_compact_repo(self) -> BubbleCompactRepository:
+        return BubbleCompactRepository(self.db)
 
     @cached_property
     def chat_assistant_repo(self) -> ChatAssistantRepository:
