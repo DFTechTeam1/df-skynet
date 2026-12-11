@@ -16,7 +16,7 @@ FRAME_SECOND = 5  # for videos longer than this
 SHORT_FRAME_SECOND = 1  # for the rest: a 5s video has no frame at second 5
 DOWNLOAD_DEADLINE = 20
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
-MAX_IMAGE_PIXELS = 100_000_000  # decompression-bomb guard
+MAX_IMAGE_PIXELS = 40_000_000  # decompression-bomb guard; also caps RAM (~160MB RGBA) of the 1-slot thumbnail worker
 DOWNLOAD_TIMEOUT = Timeout(connect=5, read=10, write=10, pool=5)
 
 
