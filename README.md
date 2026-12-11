@@ -132,7 +132,8 @@ Generation needs the Celery workers too (the API alone will accept jobs but noth
 ```bash
 celery -A services.celery_app:celery_app worker -Q image_generation,video_generation -n generation@%h
 celery -A services.celery_app:celery_app worker -Q udin_uploads -n udin@%h
-celery -A services.celery_app:celery_app beat      # periodic udin_sweep
+celery -A services.celery_app:celery_app worker -Q thumbnail --concurrency=1 -n thumbnail@%h
+celery -A services.celery_app:celery_app beat      # periodic udin_sweep, generation_reaper, search_backfill
 ```
 
 Run the standalone scheduled scripts with `sh script/run_cronjob.sh --env dev --path cronjob/sync_models.py` (also `cronjob/rotate_api_key.py`).

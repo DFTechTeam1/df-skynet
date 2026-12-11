@@ -1,10 +1,9 @@
 """End-to-end journey of one chat: it is continued (the user message is saved and announced with `chat-insertion`),
-read back without `generation_prompt`, archived (no more messages) and unarchived, then carried into a new session."""
+read back without `generation_prompt`, archived (no more messages) and unarchived, then refused a transfer while short."""
 
-import json
 from types import SimpleNamespace
 import pytest
-from services.rmq import consumer
+from services.rmq.handlers import chat_assistant as worker
 from tests.helpers import make_chat_session
 
 URL = "/api/chat-assistants"
@@ -37,14 +36,12 @@ async def test_chat_assistant_journey(authed_client, chat_ctx, chat_settings, us
     )
     assert refused.status_code == 422 and chat_calls.events == []
 
-    # 4. unarchive, then transfer: allowed for a short chat, published without a chat-insertion push
+    # 4. unarchive, then transfer: refused while the chat is not full yet, nothing is announced or published
     await authed_client.call("PATCH", f"{URL}/{session.uid}/set-archieve")
     chat_calls.insertions.clear()
-    transfer = await authed_client.call("POST", f"{URL}/{session.uid}/transfer-knowledge")
-    assert chat_calls.insertions == [] and chat_calls.events == ["publish"]
-    new_uid = transfer.json()["data"]
-    assert new_uid != str(session.uid) and chat_calls.published[-1]["from_session_uid"] == str(session.uid)
-    assert (await authed_client.call("GET", f"{URL}/{new_uid}")).status_code == 200
+    chat_calls.events.clear()
+    transfer = await authed_client.call("POST", f"{URL}/{session.uid}/transfer-knowledge", raise_for_status=False)
+    assert transfer.status_code == 422 and chat_calls.insertions == [] and chat_calls.events == []
 
 
 @pytest.mark.asyncio
@@ -68,16 +65,16 @@ async def test_generate_prompt_journey(
 
     # the worker answers: only the OpenRouter call and the push are faked
     reply = {"content": PROMPT, "attachments": [], "will_generate_prompt": False, "has_generation_prompt": True}
-    body = {"choices": [{"message": {"content": json.dumps(reply)}}], "usage": {}}
+    body = {"choices": [{"message": {"content": reply}}], "usage": {}}
 
-    async def call_chat_assistant(**kwargs):
+    async def call_chat_completions(**kwargs):
         return SimpleNamespace(status_code=200, json=lambda: body)
 
     pushes = []
-    monkeypatch.setattr(consumer, "call_chat_assistant", call_chat_assistant)
-    monkeypatch.setattr(consumer, "send_chat_assistant", lambda *args: pushes.append(args))
-    monkeypatch.setattr(consumer, "send_chat_insertion", lambda *args: None)
-    await consumer.handle_chat_assistant(chat_calls.published[0])
+    monkeypatch.setattr(worker, "call_chat_completions", call_chat_completions)
+    monkeypatch.setattr(worker, "send_chat_assistant", lambda *args: pushes.append(args))
+    monkeypatch.setattr(worker, "send_chat_insertion", lambda *args: None)
+    await worker.run_chat_assistant(chat_calls.published[0])
     assert pushes[0][0] == "success"
 
     message = (await authed_client.call("GET", f"{URL}/{session.uid}/messages/{asked.uid}")).json()["data"]

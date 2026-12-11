@@ -83,13 +83,13 @@ def _media(message):
 async def test_continue_without_attachments_publishes_no_media(
     authed_client, chat_ctx, chat_settings, user_id, chat_calls
 ):
-    """Files of earlier messages (the user's and the assistant's) are not sent as media again."""
+    """Files of earlier messages are not sent as media again: only the new message is published."""
     await chat_settings()
     session, rows = make_chat_session(chat_ctx, user_id, [("user", "look"), ("assistant", "seen")])
     for row in rows:
         attach_upload(row, user_id, chat_ctx.project_id)
     await authed_client.call("POST", _url(session), json={"content": "go on"})
-    assert [_media(m) for m in chat_calls.published[0]["content"] if _media(m)] == []
+    assert [_media(m) for m in chat_calls.published[0]["chat_assistants"] if _media(m)] == []
 
 
 @pytest.mark.asyncio

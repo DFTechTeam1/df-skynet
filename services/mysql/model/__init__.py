@@ -1,9 +1,9 @@
 from services.mysql.model.df_engine_api_key_rotation_issues import DfEngineApiKeyRotationIssues
 from services.mysql.model.df_engine_api_key_snapshots import DfEngineApiKeySnapshots
 from services.mysql.model.df_engine_api_keys import DfEngineApiKeys
+from services.mysql.model.df_engine_bubble_compacts import DfEngineBubbleCompacts
 from services.mysql.model.df_engine_chat_assistants import DfEngineChatAssistants
 from services.mysql.model.df_engine_attachments import DfEngineAttachments
-from services.mysql.model.df_engine_chat_errors import DfEngineChatErrors
 from services.mysql.model.df_engine_chat_references import DfEngineChatReferences
 from services.mysql.model.df_engine_chat_sessions import DfEngineChatSessions
 from services.mysql.model.df_engine_feature_prompt_mappings import DfEngineFeaturePromptMappings
@@ -54,9 +54,9 @@ __all__ = [
     "DfEngineApiKeyRotationIssues",
     "DfEngineApiKeySnapshots",
     "DfEngineApiKeys",
+    "DfEngineBubbleCompacts",
     "DfEngineChatAssistants",
     "DfEngineAttachments",
-    "DfEngineChatErrors",
     "DfEngineChatReferences",
     "DfEngineChatSessions",
     "DfEngineFeaturePromptMappings",
