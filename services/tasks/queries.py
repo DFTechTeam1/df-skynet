@@ -1,7 +1,7 @@
 """Queries behind the beat-scheduled tasks. Each takes an open sync session and returns plain rows."""
 
 from datetime import datetime
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session
 from services.mysql.model import (
     DfEngineGenerationResults,
@@ -68,38 +68,3 @@ def find_stale_generations(db: Session, cutoff: datetime) -> list[tuple[int, int
         )
         .all()
     )
-
-
-def find_unindexed_generation_uids(db: Session, limit: int) -> list[str]:
-    rows = (
-        db.query(DfEngineGenerationResults.uid)
-        .join(DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id)
-        .filter(
-            DfEngineGenerationResults.is_main.is_(True),
-            DfEngineGenerations.kind.in_(GENERATION_KINDS),
-            DfEngineGenerations.status == GenerationStatuses.success,
-            or_(
-                DfEngineGenerationResults.indexed_at.is_(None),
-                DfEngineGenerationResults.indexed_at < DfEngineGenerationResults.updated_at,
-            ),
-        )
-        .limit(limit)
-        .all()
-    )
-    return [uid for (uid,) in rows]
-
-
-def find_unindexed_upload_uids(db: Session, limit: int) -> list[str]:
-    rows = (
-        db.query(DfEngineUploadFiles.uid)
-        .filter(
-            DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video)),
-            or_(
-                DfEngineUploadFiles.indexed_at.is_(None),
-                DfEngineUploadFiles.indexed_at < DfEngineUploadFiles.updated_at,
-            ),
-        )
-        .limit(limit)
-        .all()
-    )
-    return [uid for (uid,) in rows]

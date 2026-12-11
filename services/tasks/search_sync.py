@@ -1,13 +1,16 @@
 from typing import Any, Literal
 from celery.signals import worker_ready
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from log import logging
 from services.celery_app import SEARCH_BACKFILL, SEARCH_DELETE, SEARCH_UPSERT, celery_app
 from services.mysql import get_sync_db
-from services.mysql.model import DfEngineGenerationResults, DfEngineUploadFiles
+from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineUploadFiles
+from services.mysql.model.df_engine_generations import GenerationStatuses
+from services.mysql.model.df_engine_upload_files import UploadFileTypes
 from services.search import get_search_engine
 from services.search.docs import (
     FILTER_FIELDS,
+    GENERATION_KINDS,
     MAIN_GENERATIONS,
     SEARCHABLE_FIELDS,
     UPLOADED_FILES,
@@ -19,7 +22,6 @@ from services.search.docs import (
     upload_qualifies,
 )
 from services.tasks.base import retry_countdown
-from services.tasks.queries import find_unindexed_generation_uids, find_unindexed_upload_uids
 from utils import local_time
 
 BACKFILL_BATCH = 500
@@ -90,15 +92,53 @@ def search_delete(self, index: str, uids: list[str]) -> dict[str, Any]:
     return {"index": index, "deleted": len(uids)}
 
 
-@celery_app.task(name=SEARCH_BACKFILL)
+@celery_app.task(name=SEARCH_BACKFILL, soft_time_limit=300, time_limit=360)
 def search_backfill() -> dict[str, int]:
-    """Queue `search_upsert` for every qualifying row that was never indexed or changed since. Re-runnable."""
+    """Index every qualifying row that was never indexed or changed since (the query already applies the same rules as
+    `generation_qualifies` / `upload_qualifies`). Upsert only: removal is `search_upsert` / `search_delete`'s job.
+    Re-runnable: a failed run leaves `indexed_at` untouched, so the next run picks the same rows up again."""
     with get_sync_db() as db:
-        generation_uids = find_unindexed_generation_uids(db, BACKFILL_BATCH)
-        upload_uids = find_unindexed_upload_uids(db, BACKFILL_BATCH)
-    for uid in generation_uids:
-        search_upsert.delay("generation", uid)  # type: ignore
-    for uid in upload_uids:
-        search_upsert.delay("upload", uid)  # type: ignore
-    logging.info(f"search_backfill queued generations={len(generation_uids)} uploads={len(upload_uids)}")
-    return {"generations": len(generation_uids), "uploads": len(upload_uids)}
+        generations = (
+            db.query(DfEngineGenerationResults)
+            .options(*generation_load_options())
+            .join(DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id)
+            .filter(
+                DfEngineGenerationResults.is_main.is_(True),
+                DfEngineGenerations.kind.in_(GENERATION_KINDS),
+                DfEngineGenerations.status == GenerationStatuses.success,
+                or_(
+                    DfEngineGenerationResults.indexed_at.is_(None),
+                    DfEngineGenerationResults.indexed_at < DfEngineGenerationResults.updated_at,
+                ),
+            )
+            .limit(BACKFILL_BATCH)
+            .all()
+        )
+        uploads = (
+            db.query(DfEngineUploadFiles)
+            .options(*upload_load_options())
+            .filter(
+                DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video)),
+                or_(
+                    DfEngineUploadFiles.indexed_at.is_(None),
+                    DfEngineUploadFiles.indexed_at < DfEngineUploadFiles.updated_at,
+                ),
+            )
+            .limit(BACKFILL_BATCH)
+            .all()
+        )
+
+        engine = get_search_engine()
+        if generations:
+            engine.upsert(MAIN_GENERATIONS, [build_generation_doc(row) for row in generations])
+        if uploads:
+            engine.upsert(UPLOADED_FILES, [build_upload_doc(row) for row in uploads])
+        for model, rows in ((DfEngineGenerationResults, generations), (DfEngineUploadFiles, uploads)):
+            if rows:  # updated_at is written back as-is, same reason as in `search_upsert`
+                db.execute(
+                    update(model)
+                    .where(model.id.in_([row.id for row in rows]))
+                    .values(indexed_at=local_time(), updated_at=model.updated_at)
+                )
+    logging.info(f"search_backfill synced generations={len(generations)} uploads={len(uploads)}")
+    return {"generations": len(generations), "uploads": len(uploads)}
