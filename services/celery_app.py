@@ -32,7 +32,7 @@ celery_app.conf.update(
         "df_engine.video_generation": {"queue": "video_generation"},
         "df_engine.udin_uploader": {"queue": "udin_uploads"},
         "df_engine.udin_sweep": {"queue": "udin_uploads"},
-        "df_engine.thumbnail": {"queue": "udin_uploads"},
+        "df_engine.thumbnail": {"queue": "thumbnail"},
         "df_engine.generation_reaper": {"queue": "udin_uploads"},
         "df_engine.search_upsert": {"queue": "search_sync"},
         "df_engine.search_delete": {"queue": "search_sync"},
