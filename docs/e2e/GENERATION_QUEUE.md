@@ -175,16 +175,14 @@ to it.
 
 ## 9. Watchdog / reaper
 
-Runs independently on a schedule (every 60s), outside the task chain:
+Runs independently on a schedule (beat, every 300s), outside the task chain:
 
-1. Scans `df_engine_queues` for `event=started` rows with no matching
-   `succeeded`/`failed`/`retried` within `soft_time_limit + grace`. This is the
-   signature of a worker that died mid-task or a message lost even with
-   `acks_late`.
-2. If reaped fewer than 2 times, requeues through the same
-   idempotency-guarded `run()` — safe, per §5.
-3. After 2 failed reap attempts, force-fails the record (`can_retry=true`) so
-   it's visible to ops instead of silently stuck forever.
+1. Finds generations in `queued`/`processing` whose last `df_engine_queues`
+   event (or `created_at` if none) is older than `STALE_AFTER` (15 min). This is
+   the signature of a worker that died mid-task (e.g. OOM).
+2. Force-fails them (status code 504), logs a `failed` queue event and
+   broadcasts the failure. It never requeues (a requeue could bill the provider
+   twice), so the user retries manually.
 
 ## Error classification reference
 
@@ -235,8 +233,8 @@ guard in §5.
 ## Operational notes / troubleshooting
 
 - **A generation is stuck at "On Process" for a long time**: check
-  `df_engine_queues` for the last event. If it's `started` with nothing after
-  it past the grace window, the watchdog should pick it up within 60s — if it
+  `df_engine_queues` for the last event. If it's the last event with nothing after
+  it past `STALE_AFTER`, the reaper should pick it up within about 5 minutes — if it
   hasn't, check the reaper job is actually running.
 - **`needs_reconciliation=true` on a failed generation**: the file exists on
   Udin but the local commit didn't land. Don't retry the generation normally —

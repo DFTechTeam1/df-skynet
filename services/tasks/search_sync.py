@@ -1,16 +1,13 @@
 from typing import Any, Literal
 from celery.signals import worker_ready
-from sqlalchemy import or_, update
+from sqlalchemy import update
 from log import logging
-from services.celery_app import celery_app
+from services.celery_app import SEARCH_BACKFILL, SEARCH_DELETE, SEARCH_UPSERT, celery_app
 from services.mysql import get_sync_db
-from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineUploadFiles
-from services.mysql.model.df_engine_generations import GenerationStatuses
-from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.mysql.model import DfEngineGenerationResults, DfEngineUploadFiles
 from services.search import get_search_engine
 from services.search.docs import (
     FILTER_FIELDS,
-    GENERATION_KINDS,
     MAIN_GENERATIONS,
     SEARCHABLE_FIELDS,
     UPLOADED_FILES,
@@ -22,6 +19,7 @@ from services.search.docs import (
     upload_qualifies,
 )
 from services.tasks.base import retry_countdown
+from services.tasks.queries import find_unindexed_generation_uids, find_unindexed_upload_uids
 from utils import local_time
 
 BACKFILL_BATCH = 500
@@ -42,7 +40,7 @@ def ensure_index_settings(**_: Any) -> None:
         logging.exception("search index settings could not be applied")
 
 
-@celery_app.task(bind=True, name="df_engine.search_upsert", **TIMEOUT)
+@celery_app.task(bind=True, name=SEARCH_UPSERT, **TIMEOUT)
 def search_upsert(self, kind: SyncKind, uid: str) -> dict[str, Any]:
     """Make the index agree with the DB for one file: index it when it qualifies, otherwise remove it. Safe to repeat,
     so it covers create, rename, move and "stopped being main" alike. `indexed_at` is set only after Algolia accepted
@@ -79,7 +77,7 @@ def search_upsert(self, kind: SyncKind, uid: str) -> dict[str, Any]:
         raise self.retry(exc=exc, countdown=retry_countdown(self))
 
 
-@celery_app.task(bind=True, name="df_engine.search_delete", **TIMEOUT)
+@celery_app.task(bind=True, name=SEARCH_DELETE, **TIMEOUT)
 def search_delete(self, index: str, uids: list[str]) -> dict[str, Any]:
     """Remove documents of rows that no longer exist (the DB row is gone, so there is nothing to reload)."""
     try:
@@ -92,37 +90,12 @@ def search_delete(self, index: str, uids: list[str]) -> dict[str, Any]:
     return {"index": index, "deleted": len(uids)}
 
 
-def _not_indexed(model: Any) -> Any:
-    return or_(model.indexed_at.is_(None), model.indexed_at < model.updated_at)
-
-
-@celery_app.task(name="df_engine.search_backfill")
+@celery_app.task(name=SEARCH_BACKFILL)
 def search_backfill() -> dict[str, int]:
     """Queue `search_upsert` for every qualifying row that was never indexed or changed since. Re-runnable."""
     with get_sync_db() as db:
-        generation_uids = [
-            uid
-            for (uid,) in db.query(DfEngineGenerationResults.uid)
-            .join(DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id)
-            .filter(
-                DfEngineGenerationResults.is_main.is_(True),
-                DfEngineGenerations.kind.in_(GENERATION_KINDS),
-                DfEngineGenerations.status == GenerationStatuses.success,
-                _not_indexed(DfEngineGenerationResults),
-            )
-            .limit(BACKFILL_BATCH)
-            .all()
-        ]
-        upload_uids = [
-            uid
-            for (uid,) in db.query(DfEngineUploadFiles.uid)
-            .filter(
-                DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video)),
-                _not_indexed(DfEngineUploadFiles),
-            )
-            .limit(BACKFILL_BATCH)
-            .all()
-        ]
+        generation_uids = find_unindexed_generation_uids(db, BACKFILL_BATCH)
+        upload_uids = find_unindexed_upload_uids(db, BACKFILL_BATCH)
     for uid in generation_uids:
         search_upsert.delay("generation", uid)  # type: ignore
     for uid in upload_uids:

@@ -1,37 +1,23 @@
 from datetime import timedelta
 from typing import Any
-from sqlalchemy import exists
 from log import logging
-from services.celery_app import celery_app
+from services.celery_app import UDIN_SWEEP, celery_app
 from services.mysql import get_sync_db
 from services.redis import CacheKeys, sync_client
-from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineGenerationUploads
-from services.mysql.model.df_engine_generations import GenerationKinds, GenerationStatuses
+from services.mysql.model import DfEngineGenerationUploads
 from services.mysql.model.df_engine_generation_uploads import UploadStatuses
+from services.tasks.queries import find_orphan_generations, find_reupload_candidates
 from services.tasks.udin_uploader import MAX_SWEEP_ATTEMPTS, udin_uploader  # noqa: F401
 from utils import local_time
 
 ORPHAN_MIN_AGE = timedelta(minutes=10)  # only spares brand-new generations; the lock below is the real guard
 LOCK_TTL = 400  # same as the manual re-upload endpoint: > the uploader's 360s time limit
-FILE_KINDS = (GenerationKinds.image, GenerationKinds.image_edit, GenerationKinds.video)
 
 
 def flag_orphans() -> int:
     """`success` generations that lost their result rows: flag them so the sweep below re-uploads from `response`."""
     with get_sync_db() as db:
-        orphans = (
-            db.query(DfEngineGenerations.id, DfEngineGenerationUploads)
-            .outerjoin(DfEngineGenerationUploads, DfEngineGenerationUploads.generation_id == DfEngineGenerations.id)
-            .filter(
-                DfEngineGenerations.status == GenerationStatuses.success,
-                DfEngineGenerations.kind.in_(FILE_KINDS),  # type: ignore
-                DfEngineGenerations.status_code == 200,
-                DfEngineGenerations.response.isnot(None),  # type: ignore
-                DfEngineGenerations.created_at < local_time() - ORPHAN_MIN_AGE,
-                ~exists().where(DfEngineGenerationResults.generation_id == DfEngineGenerations.id),
-            )
-            .all()
-        )
+        orphans = find_orphan_generations(db, local_time() - ORPHAN_MIN_AGE)
         flagged = 0
         for generation_id, upload in orphans:
             if upload is None:
@@ -45,21 +31,11 @@ def flag_orphans() -> int:
     return flagged
 
 
-@celery_app.task(name="df_engine.udin_sweep")
+@celery_app.task(name=UDIN_SWEEP)
 def udin_sweep() -> dict[str, Any]:
     flagged = flag_orphans()
     with get_sync_db() as db:
-        candidates = (
-            db.query(DfEngineGenerationUploads.generation_id, DfEngineGenerations.created_by)
-            .join(DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationUploads.generation_id)
-            .filter(
-                DfEngineGenerationUploads.needs_reconciliation == True,  # noqa: E712
-                DfEngineGenerationUploads.upload_status != UploadStatuses.success,
-                DfEngineGenerationUploads.sweep_attempts < MAX_SWEEP_ATTEMPTS,
-                DfEngineGenerations.created_by.isnot(None),
-            )
-            .all()
-        )
+        candidates = find_reupload_candidates(db, MAX_SWEEP_ATTEMPTS)
 
     redis, key = sync_client(), CacheKeys()
     requeued = 0
