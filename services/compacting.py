@@ -1,7 +1,13 @@
 import json
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Any, Optional, Union
 from error import DataValidationError
-from static.variables.chat_assistant import PARAMS_INSTRUCTION
+from static.variables.chat_assistant import (
+    COMPACT_BACKOFF_BASE_SECONDS,
+    COMPACT_BACKOFF_MAX_SECONDS,
+    COMPACT_LEASE_SECONDS,
+    PARAMS_INSTRUCTION,
+)
 
 
 def build_params_prompt(params: dict[str, Any]) -> str:
@@ -13,9 +19,30 @@ def row_tokens(row: dict[str, Any]) -> float:
     return row["actual_completion_token"] or 0
 
 
+def is_over_budget(summary_tokens: float, rows_tokens: float, budget: int) -> bool:
+    return summary_tokens + rows_tokens >= budget
+
+
 def needs_compact(summary_tokens: float, rows: list[dict[str, Any]], budget: int) -> bool:
     """The latest summary plus the rows after it reached the budget."""
-    return summary_tokens + sum(row_tokens(r) for r in rows) >= budget
+    return is_over_budget(summary_tokens, sum(row_tokens(r) for r in rows), budget)
+
+
+def as_datetime(value: Union[datetime, str, None]) -> Optional[datetime]:
+    """Rows read through the repositories carry their datetimes as text."""
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def lease_held(is_compacting: bool, started_at: Union[datetime, str, None], now: datetime) -> bool:
+    """A compaction holds the chat only while its lease is fresh: a worker that died leaves `is_compacting` behind
+    (a flag with no start time, set before leases existed, counts as stale too)."""
+    started_at = as_datetime(started_at)
+    return bool(is_compacting and started_at and now - started_at < timedelta(seconds=COMPACT_LEASE_SECONDS))
+
+
+def next_attempt_delay(fail_count: int) -> int:
+    """Seconds to leave the chat alone after `fail_count` failed compactions in a row: 60, 120, 240 ... up to the cap."""
+    return min(COMPACT_BACKOFF_BASE_SECONDS * 2**fail_count, COMPACT_BACKOFF_MAX_SECONDS)
 
 
 def split_into_chunks(

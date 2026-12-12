@@ -72,6 +72,7 @@ async def run_prompt_guardrail(payload: dict[str, Any]) -> bool:
                 actual_completion_token=guardrail.completion_tokens,
                 cost=guardrail.cost,
                 exchange_rate=guardrail.exchange_rate,
+                reply_to_id=payload["chat_id"],
             )
             db.add(chat_assistant)
 

@@ -1,4 +1,4 @@
-SAFETY_MARGIN_PRECENTAGE = 0.1
+SAFETY_MARGIN_PRECENTAGE = 0.2
 """
 Value should be 0 to 1, this variable will be used as deduction for model capabilities,
 e.g.: Model have max_input 100, when safety margin is 25% then it will deducted (100 - 25) 25, resulting max_input 75
@@ -14,6 +14,21 @@ COMPACT_CONSUMER_PREFETCH = 3
 COMPACT_PRE = "PRE"
 COMPACT_POST = "POST"
 COMPACT_TRANSFER = "XFER"
+COMPACT_LEASE_SECONDS = 600
+"""A compaction holds the chat for at most this long. A worker that died mid-run leaves `is_compacting` set;
+after the lease the next run takes over. Each model call is capped at 120s, so this covers a chunked run of ~4 calls."""
+COMPACT_BACKOFF_BASE_SECONDS = 30
+COMPACT_BACKOFF_MAX_SECONDS = 900
+"""After the n-th failed compaction in a row the chat is not compacted again for min(base * 2^n, max) seconds."""
+COMPACT_PRE_TIMEOUT_SECONDS = 20
+"""PRE compaction runs before the answer; past this the answer goes ahead without it. POST has no limit."""
+CHAT_REAPER_MIN_AGE_MINUTES = 10
+CHAT_REAPER_MAX_AGE_HOURS = 24
+CHAT_REAPER_BATCH = 200
+"""A user message with no reply after MIN_AGE is failed by the reaper; messages older than MAX_AGE are left alone."""
+CHAT_CONTENT_MAX_CHARS = 20000
+CHAT_PARAMS_MAX_CHARS = 4000
+"""Size caps of one chat message: its text, and its `params` once written as JSON (params go to the model)."""
 COMPACT_PROGRESS_START = 0
 COMPACT_PROGRESS_END = 100
 """The FE loading bar always opens at START and closes at END, whether the run succeeded or failed."""

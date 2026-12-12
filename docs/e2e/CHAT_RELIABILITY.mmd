@@ -1,0 +1,54 @@
+flowchart TD
+    A([User sends or resends a message]) --> G0{"Chat compacting? fresh lease only"}
+    G0 -- yes --> E422[422 compacting in progress, nothing saved]
+    G0 -- no --> G1{"Continue only: last message of the chat still waiting for its reply?"}
+    G1 -- yes --> E422b[422 message in progress, nothing saved]
+    G1 -- no --> SAVE[Save the user row and commit]
+    SAVE --> PUB{Queue publish ok?}
+    PUB -- no --> FQ[Mark the row 502, push chat-insertion, answer 503: the user can resend]
+    PUB -- yes --> D{"Claim the chat: free or lease expired, and not backing off?"}
+
+    D -- no, busy or backing off --> H
+    D -- yes --> E[PRE under a 20s limit]
+    E -- ok --> F[Save summary, fail count = 0, next attempt = none]
+    E -- fail or timeout --> FB["fail count + 1, next attempt = now + min(30s x 2^n, 15 min)"]
+    E -- nothing to compact --> I
+    F --> I[Release the chat]
+    FB --> I
+    I --> H[Publish to chat queue]
+
+    H --> R{Reply with reply_to_id = this message exists?}
+    R -- yes --> ACK([Ack, skip: no second model call])
+    R -- no --> GR{Guardrail active?}
+    GR -- prompt blocked --> BLK[Save refusal linked by reply_to_id, push, no model answer]
+    GR -- allowed or off --> CL["Claim the message: answer_started_at, UPDATE WHERE NULL"]
+    CL -- rowcount 0: started before, no reply --> MF[mark_chat_failed 502: user resends]
+    CL -- rowcount 1 --> TPL[Read the live templates: instruction, chat_assistant, enhance_prompt in prompt mode]
+    TPL --> J[Call the chat model]
+    J -- raises, process alive --> RS[Release the claim, retry after 1s 2s 4s]
+    RS --> R
+    RS -- 3 retries used --> DL[".failed queue, then mark_chat_failed 502"]
+    J -. killed mid-call .-> LOST[Paid once and lost, the redelivery hits rowcount 0]
+    LOST -.-> CL
+    J -- ok --> L[Insert reply with reply_to_id, UNIQUE]
+    L -- duplicate, already answered --> ACK
+    L --> PUSH[Push chat-insertion and chat-response]
+    MF --> PUSH
+    DL --> PUSH
+    L --> N[Publish POST compact: no time limit, same backoff]
+    N --> D
+
+    SIG["SIGTERM: stop taking messages, finish in-flight ones, up to 150s"] -.-> J
+    REAP["Chat reaper every 5 min: user row 10 min to 24 h old, status 200, no linked reply"] --> MF2[Insert 502 reply with reply_to_id, then push]
+    MF2 -- duplicate, a real reply won --> ACK
+
+    T([Transfer knowledge]) --> U{Compaction holding the chat? fresh lease only}
+    U -- yes --> U1[422 compacting in progress]
+    U -- no --> U2[Continue with the other guards]
+
+    classDef new fill:#dfd,stroke:#080
+    classDef chg fill:#ffe9b3,stroke:#b80
+    classDef bad fill:#fdd,stroke:#c00
+    class G1,PUB,FB,E,R,CL,MF,RS,LOST,SIG,REAP,MF2,ACK,TPL new
+    class G0,D,F,L,U,I chg
+    class E422,E422b,FQ,U1,DL bad

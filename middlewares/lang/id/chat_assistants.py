@@ -27,5 +27,6 @@ class ChatAssistantsMessage:
             "chat_assistant_feature_not_configured": "Asisten chat belum diatur. Silakan minta administrator untuk mengaktifkan fitur asisten chat.",
             "enhance_prompt_feature_not_configured": "Pembuatan prompt belum diatur. Silakan minta administrator untuk mengaktifkan fitur enhance prompt.",
             "chat_assistant_safety_margin_invalid": "Batas aman (safety margin) asisten chat diatur ke {value}, padahal harus berupa angka dari 0 sampai 1 (misalnya 0.9). Silakan minta administrator untuk memperbaiki pengaturan safety margin.",
+            "chat_assistant_message_in_progress": "Satu pesan di chat ini masih dijawab. Tunggu balasannya, lalu kirim pesan berikutnya.",
             "chat_assistant_failed": "Maaf, asisten belum bisa membalas pesan ini. Silakan coba kirim ulang. Jika masih gagal, mulai chat baru atau hubungi admin.",
         }
