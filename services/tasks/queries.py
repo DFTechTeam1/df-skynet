@@ -2,8 +2,10 @@
 
 from datetime import datetime
 from sqlalchemy import exists, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from services.mysql.model import (
+    DfEngineChatAssistants,
+    DfEngineChatSessions,
     DfEngineGenerationResults,
     DfEngineGenerations,
     DfEngineGenerationUploads,
@@ -68,3 +70,36 @@ def find_stale_generations(db: Session, cutoff: datetime) -> list[tuple[int, int
         )
         .all()
     )
+
+
+def find_unanswered_chats(
+    db: Session, older_than: datetime, newer_than: datetime, limit: int
+) -> list[tuple[int, str, int, int | None, int | None, str]]:
+    """User messages still marked fine (status 200) that nobody answered: (id, uid, session_id, model_id,
+    apikeyable_id, session uid). Only columns the failed reply needs. A message is answered when a reply links to it
+    (`reply_to_id`); messages older than the first linked reply were answered before the link existed and cannot be
+    judged, so they are left alone."""
+    reply = aliased(DfEngineChatAssistants)
+    first_linked = select(func.min(DfEngineChatAssistants.reply_to_id)).scalar_subquery()
+    return (
+        db.query(
+            DfEngineChatAssistants.id,
+            DfEngineChatAssistants.uid,
+            DfEngineChatAssistants.session_id,
+            DfEngineChatAssistants.model_id,
+            DfEngineChatAssistants.apikeyable_id,
+            DfEngineChatSessions.uid,
+        )
+        .join(DfEngineChatSessions, DfEngineChatSessions.id == DfEngineChatAssistants.session_id)
+        .filter(
+            DfEngineChatAssistants.role == "user",
+            func.coalesce(DfEngineChatAssistants.status_code, 200) == 200,
+            DfEngineChatAssistants.sent_at < older_than,
+            DfEngineChatAssistants.sent_at > newer_than,
+            DfEngineChatAssistants.id >= first_linked,
+            ~exists().where(reply.reply_to_id == DfEngineChatAssistants.id),
+        )
+        .order_by(DfEngineChatAssistants.id)
+        .limit(limit)
+        .all()
+    )  # type: ignore

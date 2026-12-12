@@ -1,6 +1,7 @@
 """`run_chat_assistant` against fakes: the OpenRouter call, the DB session and the push."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 from services.mysql.model import DfEngineAttachments, DfEngineChatAssistants, DfEngineChatReferences
 from services.rmq.handlers import chat_assistant as worker
@@ -43,6 +44,7 @@ class FakeDb:
 
     async def execute(self, statement):
         self.statements.append(statement.compile().params)
+        return SimpleNamespace(rowcount=1)  # the answer claim: this run is the first
 
     async def run_sync(self, fn):
         return 1
@@ -70,6 +72,11 @@ def run(monkeypatch):
 
     monkeypatch.setattr(worker, "make_session", lambda url: db)
     monkeypatch.setattr(worker, "build_chat_messages", no_history)
+
+    async def first_run(db, chat_id):
+        return True
+
+    monkeypatch.setattr(worker, "claim_answer", first_run)  # the claim has its own tests below
     monkeypatch.setattr(worker, "send_chat_assistant", lambda *args: pushes.append(args))
     monkeypatch.setattr(worker, "send_chat_insertion", lambda *args: insertions.append(args))
 
@@ -176,3 +183,116 @@ async def test_a_failed_message_does_not_use_up_the_yes(run):
     out = await run(None, body={"error": {"message": "boom"}}, generate_prompt=True)
     assert out.pushes[0][0] == "failed"
     assert len(out.db.statements) == 2  # the user's message status and the session cost, no flag clearing
+
+
+def _claim(rowcount):
+    db = FakeDb()
+
+    async def execute(statement):
+        db.statements.append(statement.compile().params)
+        return SimpleNamespace(rowcount=rowcount)
+
+    db.execute = execute
+    return db
+
+
+@pytest.mark.asyncio
+async def test_the_first_run_claims_the_message_and_a_redelivery_does_not():
+    first = _claim(1)
+    assert await worker.claim_answer(first, 5) is True
+    assert first.statements[0]["id_1"] == 5 and first.committed
+    assert await worker.claim_answer(_claim(0), 5) is False  # answer_started_at was already set
+
+
+@pytest.mark.asyncio
+async def test_a_message_started_before_and_never_answered_is_failed_not_sent_again(monkeypatch):
+    failed = []
+    model_call = AsyncMock()
+    db = FakeDb()
+
+    async def no_history(db, payload):
+        return []
+
+    async def taken(db, chat_id):
+        return False
+
+    async def fail(payload, exc):
+        failed.append(payload["chat_id"])
+
+    monkeypatch.setattr(worker, "make_session", lambda url: db)
+    monkeypatch.setattr(worker, "build_chat_messages", no_history)
+    monkeypatch.setattr(worker, "claim_answer", taken)
+    monkeypatch.setattr(worker, "mark_chat_failed", fail)
+    monkeypatch.setattr(worker, "call_chat_completions", model_call)
+    assert await worker.run_chat_assistant({"chat_id": 5, "session_id": 4}) is None
+    assert failed == [5]
+    model_call.assert_not_awaited()  # no second (paid) model call
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_raises_gives_the_message_back_for_the_normal_retry(monkeypatch):
+    released = []
+    db = FakeDb()
+
+    async def no_history(db, payload):
+        return []
+
+    async def first_run(db, chat_id):
+        return True
+
+    async def boom(payload, messages):
+        raise RuntimeError("openrouter down")
+
+    async def release(chat_id):
+        released.append(chat_id)
+
+    monkeypatch.setattr(worker, "make_session", lambda url: db)
+    monkeypatch.setattr(worker, "build_chat_messages", no_history)
+    monkeypatch.setattr(worker, "claim_answer", first_run)
+    monkeypatch.setattr(worker, "answer_chat", boom)
+    monkeypatch.setattr(worker, "release_answer", release)
+    with pytest.raises(RuntimeError):
+        await worker.run_chat_assistant({"chat_id": 5, "session_id": 4})
+    assert released == [5]
+
+
+@pytest.mark.asyncio
+async def test_a_second_reply_for_the_same_message_is_dropped(run, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    async def duplicate():
+        raise IntegrityError("INSERT", {}, Exception("Duplicate entry '5' for key 'uq_chat_assistants_reply_to_id'"))
+
+    out_db = FakeDb()
+    monkeypatch.setattr(worker, "make_session", lambda url: out_db)
+    out_db.flush = duplicate
+
+    async def rollback():
+        out_db.rolled_back = True
+
+    out_db.rollback = rollback
+
+    async def call(**kwargs):
+        return FakeResult({"choices": [{"message": {"content": _reply()}}], "usage": {}})
+
+    async def no_history(db, payload):
+        return []
+
+    async def first_run(db, chat_id):
+        return True
+
+    monkeypatch.setattr(worker, "call_chat_completions", call)
+    monkeypatch.setattr(worker, "build_chat_messages", no_history)
+    monkeypatch.setattr(worker, "claim_answer", first_run)
+    payload = {
+        "chat_assistants": [],
+        "api_key": {"id": 1, "key": "k"},
+        "model": {"id": 2, "model_id": "m", "top_provider": {}},
+        "user_id": 3,
+        "lang": "en",
+        "session_id": 4,
+        "session_uid": "s",
+        "chat_id": 5,
+    }
+    assert await worker.run_chat_assistant(payload) is None
+    assert out_db.rolled_back and not out_db.committed  # the first reply stands, nothing is pushed twice

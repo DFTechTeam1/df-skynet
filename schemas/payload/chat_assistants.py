@@ -1,14 +1,30 @@
+import json
 import re
 from pydantic import BaseModel, Field, field_validator, model_validator
 from schemas.payload.base import Attachment
 from uuid import UUID
 from typing import Any
+from static.variables.chat_assistant import CHAT_CONTENT_MAX_CHARS, CHAT_PARAMS_MAX_CHARS
 
 
 class ChatMessagePayload(BaseModel):
-    content: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1, max_length=CHAT_CONTENT_MAX_CHARS)
     attachments: list[Attachment] = Field(default_factory=list)
     params: dict[str, Any] = Field({})
+
+    @field_validator("content")
+    @classmethod
+    def content_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("content must not be blank")
+        return value
+
+    @field_validator("params")
+    @classmethod
+    def params_not_too_large(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(json.dumps(value, ensure_ascii=False, default=str)) > CHAT_PARAMS_MAX_CHARS:
+            raise ValueError(f"params must be at most {CHAT_PARAMS_MAX_CHARS} characters as JSON")
+        return value
 
     @model_validator(mode="after")
     def dedupe_attachments(self):
@@ -41,3 +57,9 @@ class ContinueSessionPayload(ChatMessagePayload):
 
 class UpdateSessionPayload(BaseModel):
     topic: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("topic", mode="before")
+    @classmethod
+    def collapse_whitespace(cls, value: Any) -> Any:
+        """Newlines and repeated spaces become one space; a blank topic is left empty and fails `min_length`."""
+        return " ".join(value.split()) if isinstance(value, str) else value

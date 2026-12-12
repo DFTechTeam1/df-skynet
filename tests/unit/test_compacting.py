@@ -71,9 +71,10 @@ from services.rmq.handlers import compact_bubble
 
 
 class _Db:
-    def __init__(self, is_compacting=False):
+    def __init__(self, rowcount=1, fail_count=0):
         self.rolled_back = False
-        self.is_compacting = is_compacting
+        self.rowcount = rowcount
+        self.fail_count = fail_count
         self.statements = []
         self.committed = 0
 
@@ -85,11 +86,13 @@ class _Db:
 
     async def execute(self, statement):
         self.statements.append(statement)
-        flag = self.is_compacting
+        db = self
 
         class Result:
+            rowcount = db.rowcount
+
             def scalar_one(self):
-                return flag
+                return db.fail_count
 
         return Result()
 
@@ -121,19 +124,49 @@ def test_progress_reports_failed_and_rolls_back_when_the_body_raises(monkeypatch
     assert pushes == [("on_progress", "u", 0), ("failed", "u", 100)]
 
 
-def test_claim_selects_the_chat_for_update_and_takes_it():
+def test_claim_is_one_conditional_update_and_wins_with_rowcount_1():
     from sqlalchemy.dialects import mysql
 
-    db = _Db(is_compacting=False)
+    db = _Db(rowcount=1)
     assert asyncio.run(compact_bubble.claim_compacting(db, 1)) is True
-    assert "FOR UPDATE" in str(db.statements[0].compile(dialect=mysql.dialect()))
-    assert db.committed == 1 and not db.rolled_back  # the flag was set and committed
+    sql = str(db.statements[0].compile(dialect=mysql.dialect()))
+    assert sql.startswith("UPDATE") and "FOR UPDATE" not in sql  # no row lock during the model call
+    assert "compacting_started_at" in sql and "compact_next_attempt_at" in sql  # lease and backoff in the same step
+    assert db.committed == 1
 
 
-def test_claim_refuses_a_chat_that_is_already_being_compacted():
-    db = _Db(is_compacting=True)
+def test_claim_loses_when_another_run_holds_a_fresh_lease_or_the_chat_backs_off():
+    db = _Db(rowcount=0)
     assert asyncio.run(compact_bubble.claim_compacting(db, 1)) is False
-    assert db.rolled_back and db.committed == 0  # nothing was set, the row lock was released
+
+
+def _release(ok, fail_count=0):
+    db = _Db(fail_count=fail_count)
+    asyncio.run(compact_bubble.release_compacting(db, 1, ok))
+    return db, db.statements[-1].compile().params
+
+
+def test_a_successful_run_gives_the_chat_back_and_ends_the_failure_streak():
+    db, params = _release(True, fail_count=3)
+    assert params["is_compacting"] is False and params["compacting_started_at"] is None
+    assert params["compact_fail_count"] == 0 and params["compact_next_attempt_at"] is None
+    assert db.committed == 1
+
+
+def test_a_failed_run_counts_the_failure_and_delays_the_next_try():
+    from datetime import timedelta
+    from utils import local_time
+
+    before = local_time()
+    _, params = _release(False, fail_count=1)  # the 2nd failure in a row: 30s * 2^2
+    assert params["is_compacting"] is False and params["compact_fail_count"] == 2
+    wait = params["compact_next_attempt_at"] - before
+    assert timedelta(seconds=119) < wait < timedelta(seconds=125)
+
+
+def test_a_run_that_had_nothing_to_compact_keeps_the_streak():
+    _, params = _release(None, fail_count=3)
+    assert "compact_fail_count" not in params and params["is_compacting"] is False
 
 
 from services.rmq import consumer
@@ -218,7 +251,7 @@ def test_a_taken_chat_skips_planning_and_never_touches_the_flag(monkeypatch):
 
     monkeypatch.setattr(compact_queue, "claim_compacting", taken)
     monkeypatch.setattr(compact_queue, "plan_compact", must_not_run)
-    monkeypatch.setattr(compact_queue, "set_compacting", must_not_run)
+    monkeypatch.setattr(compact_queue, "release_compacting", must_not_run)
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     asyncio.run(compact_queue.compact_if_needed({"session_id": 1}, 5, "POST"))
     must_not_run.assert_not_awaited()
@@ -233,8 +266,8 @@ def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
     async def plan(*args):
         raise RuntimeError("db down")
 
-    async def release(db, session_id, value):
-        calls.append(("release", value))
+    async def release(db, session_id, ok):
+        calls.append(("release", ok))
 
     class FakeSession:
         async def __aenter__(self):
@@ -245,10 +278,10 @@ def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
 
     monkeypatch.setattr(compact_queue, "claim_compacting", taken)
     monkeypatch.setattr(compact_queue, "plan_compact", plan)
-    monkeypatch.setattr(compact_queue, "set_compacting", release)
+    monkeypatch.setattr(compact_queue, "release_compacting", release)
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     asyncio.run(compact_queue.compact_if_needed({"session_id": 1}, 5, "POST"))
-    assert calls == [("release", False)]
+    assert calls == [("release", False)]  # a run that raises counts as a failed compaction
 
 
 from services.rmq.handlers.chat_context import unique_messages
@@ -287,21 +320,15 @@ def test_params_prompt_carries_the_values_as_json():
     assert '"resolution": "2K"' in text and '"aspect_ratio": "16:9"' in text
 
 
-def test_old_params_rows_are_recognised_and_other_system_rows_are_not():
-    old = {"role": "system", "content": build_params_prompt({"duration": 10})}
-    rules = {"role": "system", "content": "You are the AI assistant of Dfactory Visual"}
-    user = {"role": "user", "content": build_params_prompt({"duration": 10})}
-    assert chat_context.is_params_row(old)
-    assert not chat_context.is_params_row(rules)
-    assert not chat_context.is_params_row(user)
+def _build(monkeypatch, params, rows, chat=(), enhance=(), prompt_mode=False):
+    seen = {}
 
-
-def _build(monkeypatch, params, rows):
     class FakeChatRepo:
         def __init__(self, db):
             pass
 
         async def get_chat_assistant(self, **kwargs):
+            seen.update(kwargs)
             return rows
 
     class FakeSessionRepo:
@@ -311,45 +338,108 @@ def _build(monkeypatch, params, rows):
         async def get_chat_session(self, **kwargs):
             return params
 
+    class FakeFeatureRepo:
+        def __init__(self, db):
+            pass
+
+        async def get_active_prompts(self, feature_type):
+            return list({"chat_assistant": chat, "enhance_prompt": enhance}[str(feature_type)])
+
     async def no_summary(db, session_id):
         return None
 
+    async def mode(db, payload):
+        return prompt_mode
+
     monkeypatch.setattr(chat_context, "ChatAssistantRepository", FakeChatRepo)
     monkeypatch.setattr(chat_context, "ChatSessionRepository", FakeSessionRepo)
+    monkeypatch.setattr(chat_context, "FeatureRepository", FakeFeatureRepo)
     monkeypatch.setattr(chat_context, "get_latest_compact", no_summary)
+    monkeypatch.setattr(chat_context, "in_prompt_mode", mode)
     payload = {"session_id": 1, "chat_id": 9, "chat_assistants": [{"role": "user", "content": "new"}]}
-    return asyncio.run(chat_context.build_chat_messages(object(), payload))
+    messages = asyncio.run(chat_context.build_chat_messages(object(), payload))
+    return messages, seen
+
+
+def _system_texts(messages):
+    return [m["content"][0]["text"] for m in messages if m["role"] == "system"]
+
+
+def test_saved_system_rows_are_not_loaded_so_old_and_new_copies_are_never_both_sent(monkeypatch):
+    from sqlalchemy.dialects import mysql
+
+    _, seen = _build(monkeypatch, {}, [])
+    sql = " ".join(str(f.compile(dialect=mysql.dialect())) for f in seen["filters"])
+    assert "`role` !=" in sql and "`role` =" not in sql  # system rows are excluded, never requested
+
+
+def test_the_chat_input_starts_with_the_live_instruction_and_chat_assistant_templates(monkeypatch):
+    messages, _ = _build(monkeypatch, {}, [], chat=["template A", "template B"])
+    texts = _system_texts(messages)
+    assert texts[1:] == ["template A", "template B"] and texts[0].startswith("You are")  # the static instruction first
+    assert messages[-1]["content"] == "new"
+
+
+def test_an_edited_template_shows_only_its_current_text(monkeypatch):
+    first, _ = _build(monkeypatch, {}, [], chat=["old text"])
+    second, _ = _build(monkeypatch, {}, [], chat=["new text"])
+    assert "old text" in _system_texts(first) and "new text" not in _system_texts(first)
+    assert "new text" in _system_texts(second) and "old text" not in _system_texts(second)
+
+
+def test_guidelines_are_added_only_in_prompt_mode(monkeypatch):
+    off, _ = _build(monkeypatch, {}, [], chat=["rule"], enhance=["guideline"], prompt_mode=False)
+    on, _ = _build(monkeypatch, {}, [], chat=["rule"], enhance=["guideline"], prompt_mode=True)
+    assert "guideline" not in _system_texts(off)
+    assert _system_texts(on)[-2:] == ["rule", "guideline"]
+
+
+def test_a_template_wired_to_both_features_is_sent_once(monkeypatch):
+    messages, _ = _build(monkeypatch, {}, [], chat=["shared"], enhance=["shared", "extra"], prompt_mode=True)
+    assert _system_texts(messages).count("shared") == 1
+
+
+def test_a_chat_with_no_active_template_still_gets_the_instruction(monkeypatch):
+    messages, _ = _build(monkeypatch, {}, [], chat=[])
+    assert len(_system_texts(messages)) == 1
 
 
 def test_the_chat_input_has_exactly_one_params_message_from_the_session(monkeypatch):
-    rows = [
-        {"id": 1, "role": "system", "content": "rules", "status_code": 200, "chat_references": []},
-        {
-            "id": 2,
-            "role": "system",
-            "content": build_params_prompt({"resolution": "2K"}),
-            "status_code": 200,
-            "chat_references": [],
-        },
-        {
-            "id": 3,
-            "role": "system",
-            "content": build_params_prompt({"duration": 10}),
-            "status_code": 200,
-            "chat_references": [],
-        },
-    ]
-    messages = _build(monkeypatch, {"resolution": "4K"}, rows)
-    texts = [m["content"][0]["text"] for m in messages if m["role"] == "system"]
-    params_texts = [t for t in texts if t.startswith("The user supplied")]
-    assert len(params_texts) == 1 and '"resolution": "4K"' in params_texts[0]  # the session value, not the old rows
-    assert "rules" in texts
+    messages, _ = _build(monkeypatch, {"resolution": "4K"}, [])
+    params_texts = [t for t in _system_texts(messages) if t.startswith("The user supplied")]
+    assert len(params_texts) == 1 and '"resolution": "4K"' in params_texts[0]
 
 
 def test_no_params_message_when_the_session_has_none(monkeypatch):
-    rows = [{"id": 1, "role": "system", "content": "rules", "status_code": 200, "chat_references": []}]
-    messages = _build(monkeypatch, {}, rows)
-    assert [m["content"][0]["text"] for m in messages if m["role"] == "system"] == ["rules"]
+    messages, _ = _build(monkeypatch, {}, [])
+    assert not [t for t in _system_texts(messages) if t.startswith("The user supplied")]
+
+
+def _prompt_mode_db(found):
+    class Result:
+        def first(self):
+            return (1,) if found else None
+
+    class Db:
+        statements = []
+
+        async def execute(self, statement):
+            Db.statements.append(statement)
+            return Result()
+
+    return Db()
+
+
+def test_prompt_mode_follows_the_flag_without_asking_the_database():
+    db = _prompt_mode_db(False)
+    assert asyncio.run(chat_context.in_prompt_mode(db, {"generate_prompt": True, "session_id": 1, "chat_id": 9}))
+    assert db.statements == []
+
+
+def test_prompt_mode_also_holds_when_an_earlier_reply_asked_or_wrote_a_prompt():
+    payload = {"session_id": 1, "chat_id": 9}  # a resend carries no generate_prompt
+    assert asyncio.run(chat_context.in_prompt_mode(_prompt_mode_db(True), payload))
+    assert not asyncio.run(chat_context.in_prompt_mode(_prompt_mode_db(False), payload))
 
 
 from services.rmq.handlers import chat_failed
@@ -560,3 +650,63 @@ def test_a_tiny_price_is_written_as_a_plain_decimal_not_as_scientific_notation(m
 def test_a_compaction_without_an_estimate_saves_zero(monkeypatch):
     _, row, _ = _compact(monkeypatch, {"summary": "short"})
     assert row.estimated_full_history_cost == 0
+
+
+from datetime import datetime, timedelta
+from services.compacting import lease_held, next_attempt_delay
+
+NOW = datetime(2026, 12, 12, 12, 0, 0)
+
+
+def test_a_fresh_lease_holds_the_chat_and_a_stale_or_missing_one_does_not():
+    assert lease_held(True, NOW - timedelta(seconds=30), NOW)
+    assert not lease_held(True, NOW - timedelta(hours=1), NOW)  # the worker died, the flag was left behind
+    assert not lease_held(True, None, NOW)  # flag set before leases existed
+    assert not lease_held(False, NOW, NOW)
+
+
+def test_backoff_doubles_from_60s_and_stops_at_15_minutes():
+    assert [next_attempt_delay(n) for n in (1, 2, 3, 4, 5, 9)] == [60, 120, 240, 480, 900, 900]
+
+
+def test_a_redelivered_message_that_already_has_a_reply_is_skipped(monkeypatch):
+    guardrail, answer = AsyncMock(), AsyncMock()
+
+    async def answered(chat_id):
+        return True
+
+    monkeypatch.setattr(consumer, "already_answered", answered)
+    monkeypatch.setattr(consumer, "run_prompt_guardrail", guardrail)
+    monkeypatch.setattr(consumer, "run_chat_assistant", answer)
+    asyncio.run(consumer.dispatch_chat({"chat_id": 5, "prompt_validations": ["x"], "chat_assistants": ["y"]}))
+    guardrail.assert_not_awaited()
+    answer.assert_not_awaited()
+
+
+def test_the_reaper_fails_each_lost_message_and_keeps_going_when_one_fails(monkeypatch):
+    from services.tasks import chat_reaper
+
+    failed = []
+
+    async def mark(payload, exc):
+        if payload["chat_id"] == 1:
+            raise RuntimeError("db down")
+        failed.append(payload)
+
+    monkeypatch.setattr(chat_reaper, "mark_chat_failed", mark)
+    stale = [(1, "c1", 7, 2, 3, "s7"), (2, "c2", 7, 2, 3, "s7")]
+    assert asyncio.run(chat_reaper.fail_chats(stale)) == 1
+    assert failed[0]["chat_id"] == 2 and failed[0]["session_uid"] == "s7" and failed[0]["model"] == {"id": 2}
+
+
+def test_a_second_reply_for_a_message_is_recognised_as_a_duplicate():
+    from sqlalchemy.exc import IntegrityError
+
+    dup = IntegrityError("INSERT", {}, Exception("Duplicate entry '5' for key 'uq_chat_assistants_reply_to_id'"))
+    other = IntegrityError("INSERT", {}, Exception("Cannot add a foreign key constraint"))
+    assert chat_failed.is_duplicate_reply(dup) and not chat_failed.is_duplicate_reply(other)
+
+
+def test_datetimes_that_arrive_as_text_from_the_repositories_work_too():
+    assert lease_held(True, (NOW - timedelta(seconds=30)).isoformat(sep=" "), NOW)
+    assert not lease_held(True, (NOW - timedelta(hours=1)).isoformat(sep=" "), NOW)

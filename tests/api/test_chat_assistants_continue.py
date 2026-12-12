@@ -1,7 +1,8 @@
 import pytest
 from sqlalchemy import func, select, update
 from middlewares.lang import resolve_message
-from services.mysql.model import DfEngineChatAssistants, DfEngineModelOptions, DfEngineUploadFiles
+from services.mysql.model import DfEngineChatAssistants, DfEngineChatSessions, DfEngineModelOptions, DfEngineUploadFiles
+from utils import local_time
 from tests.helpers import attach_upload, make_chat_session
 
 
@@ -121,3 +122,104 @@ async def test_continue_with_video_the_model_cannot_read_is_422(
     assert resp.status_code == 422, resp.text
     assert resolve_message("chat_assistant_video_not_supported", "en") in resp.json()["message"]
     assert chat_calls.events == [] and await _count(db_session, session.id) == 2
+
+
+async def _compacting(db_session, session):
+    await db_session.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session.id)  # type: ignore
+        .values(is_compacting=True, compacting_started_at=local_time())
+    )
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_continue_while_the_chat_is_compacting_is_422_and_nothing_is_saved(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await _compacting(db_session, session)
+    count = await _count(db_session, session.id)
+    resp = await authed_client.call("POST", _url(session), json={"content": "and now?"}, raise_for_status=False)
+    assert resp.status_code == 422
+    assert chat_calls.events == [] and await _count(db_session, session.id) == count
+
+
+@pytest.mark.asyncio
+async def test_continue_is_accepted_once_the_compaction_ended_or_its_worker_died(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    from datetime import timedelta
+
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await db_session.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session.id)  # type: ignore
+        .values(is_compacting=True, compacting_started_at=local_time() - timedelta(hours=1))  # the lease ran out
+    )
+    await db_session.commit()
+    resp = await authed_client.call("POST", _url(session), json={"content": "and now?"}, raise_for_status=False)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+async def test_continue_while_the_last_message_has_no_reply_yet_is_422(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    """One message at a time: nothing is saved or published while the previous message waits for its reply."""
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello"), ("user", "and?")])
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == 422 and "still being answered" in resp.text
+    assert chat_calls.events == [] and await _count(db_session, session.id) == 3
+
+
+@pytest.mark.asyncio
+async def test_continue_after_a_failed_message_is_accepted(authed_client, chat_ctx, chat_settings, user_id, chat_calls):
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "sorry", {"status_code": 502})])
+    resp = await authed_client.call("POST", _url(session), json={"content": "again"}, raise_for_status=False)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [{"content": "   "}, {"content": "x" * 20001}, {"content": "hi", "params": {"k": "v" * 4001}}],
+)
+async def test_continue_with_a_blank_or_oversized_message_is_422(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls, body
+):
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    resp = await authed_client.call("POST", _url(session), json=body, raise_for_status=False)
+    assert resp.status_code == 422 and chat_calls.events == []
+
+
+@pytest.mark.asyncio
+async def test_continue_when_the_queue_is_down_fails_the_saved_message_so_it_can_be_resent(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
+):
+    from error import ServiceError
+
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+
+    async def down(message, queue_name=None):
+        raise ServiceError(status_code=503, message="chat_queue_unavailable")
+
+    monkeypatch.setattr("apps.controller.chat_assistants.publish_message", down)
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == 503
+    await db_session.commit()
+    row = (
+        await db_session.execute(
+            select(DfEngineChatAssistants).where(  # type: ignore
+                DfEngineChatAssistants.session_id == session.id, DfEngineChatAssistants.content == "more"
+            )
+        )
+    ).scalar_one()
+    assert row.status_code == 502  # the FE offers resend at once
+    assert chat_calls.insertions[-1] == ("success", str(session.uid), row.uid)

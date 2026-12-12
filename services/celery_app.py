@@ -9,6 +9,7 @@ UDIN_UPLOADER = "df_engine.udin_uploader"
 UDIN_SWEEP = "df_engine.udin_sweep"
 THUMBNAIL = "df_engine.thumbnail"
 GENERATION_REAPER = "df_engine.generation_reaper"
+CHAT_REAPER = "df_engine.chat_reaper"
 SEARCH_UPSERT = "df_engine.search_upsert"
 SEARCH_DELETE = "df_engine.search_delete"
 SEARCH_BACKFILL = "df_engine.search_backfill"
@@ -20,6 +21,7 @@ TASK_ROUTES = {
     UDIN_SWEEP: {"queue": "udin_uploads"},
     THUMBNAIL: {"queue": "thumbnail"},
     GENERATION_REAPER: {"queue": "udin_uploads"},
+    CHAT_REAPER: {"queue": "udin_uploads"},
     SEARCH_UPSERT: {"queue": "search_sync"},
     SEARCH_DELETE: {"queue": "search_sync"},
     SEARCH_BACKFILL: {"queue": "search_sync"},
@@ -28,6 +30,7 @@ TASK_ROUTES = {
 BEAT_SCHEDULE = {
     "udin-sweep-every-5-minutes": {"task": UDIN_SWEEP, "schedule": 300.0},
     "generation-reaper-every-5-minutes": {"task": GENERATION_REAPER, "schedule": 300.0},
+    "chat-reaper-every-5-minutes": {"task": CHAT_REAPER, "schedule": 300.0},
     "search-backfill-hourly": {"task": SEARCH_BACKFILL, "schedule": 3600.0},
 }
 
@@ -41,6 +44,7 @@ celery_app = Celery(
         "services.tasks.udin_uploader",
         "services.tasks.udin_sweep",
         "services.tasks.generation_reaper",
+        "services.tasks.chat_reaper",
         "services.tasks.search_sync",
         "services.tasks.thumbnail",
     ],

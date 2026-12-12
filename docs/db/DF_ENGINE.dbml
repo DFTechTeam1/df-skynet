@@ -490,6 +490,9 @@ Table df_engine_chat_sessions {
     menu_id bigint [not null]
     project_id bigint [not null]
     created_by bigint [not null]
+    compacting_started_at timestamp [default: null, note: "When the running compaction took the chat. is_compacting only counts while this is fresh (lease, 10 min); a dead worker's flag runs out"]
+    compact_fail_count smallint [not null, default: 0, note: "Failed compactions in a row. Back to 0 on success"]
+    compact_next_attempt_at timestamp [default: null, note: "No compaction before this moment (backoff: min(30s x 2^n, 15 min)). NULL = none"]
 }
 
 Table df_engine_attachments {
@@ -527,9 +530,12 @@ Table df_engine_chat_assistants {
     estimated_completion_token double [not null, default: 0, note: "Will be calculated manual via formula / code"]
     actual_completion_token double [not null, default: 0, note: "Will be get the information from the api completion response"]
     accuracy_completion_token decimal(12, 6) [not null, default: 0, note: "Will calculate with formula max(0, 1 - abs(estimated_completion_token - actual_completion_token) / actual_completion_token): 1 = estimate matches the actual, 0 = big gap (or no actual)"]
+    reply_to_id bigint [default: null, unique, note: "On a reply: the user row it answers. UNIQUE so a message is answered at most once. NULL on user/system rows and old replies"]
+    answer_started_at timestamp [default: null, note: "On a user row: set right before the model call. A redelivery that finds it set and no reply knows the worker died mid-call"]
 
     indexes {
         (apikeyable_type, apikeyable_id) [name: 'idx_chat_assistants_apikeyable']
+        (role, sent_at) [name: 'ix_chat_assistants_role_sent_at']
     }
 }
 

@@ -3,6 +3,7 @@ the resend action (can_resend is true for a user row whose status_code is not 20
 
 from typing import Any
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from apps.secret import DB_ASYNC_URL
 from log import logging
 from middlewares.lang import resolve_message
@@ -12,6 +13,11 @@ from services.pusher import send_chat_assistant, send_chat_insertion
 from static.variables.chat_assistant import COMPACT_POST
 
 FAILED_STATUS_CODE = 502
+
+
+def is_duplicate_reply(exc: Exception) -> bool:
+    """The UNIQUE `reply_to_id` refused a second reply: the message was already answered."""
+    return isinstance(exc, IntegrityError) and "reply_to_id" in str(exc.orig)
 
 
 async def mark_chat_failed(payload: dict[str, Any], exc: Exception) -> None:
@@ -28,9 +34,16 @@ async def mark_chat_failed(payload: dict[str, Any], exc: Exception) -> None:
             apikeyable_type=DfEngineApiKeys.__name__,
             content=resolve_message("chat_assistant_failed", payload["lang"]),
             status_code=FAILED_STATUS_CODE,
+            reply_to_id=payload["chat_id"],
         )
         db.add(reply)
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as error:
+            if not is_duplicate_reply(error):
+                raise
+            logging.info("chat message already answered chat_id=%s, nothing to fail", payload["chat_id"])
+            return
         await db.execute(
             update(DfEngineChatAssistants)
             .where(DfEngineChatAssistants.id == payload["chat_id"])  # type: ignore

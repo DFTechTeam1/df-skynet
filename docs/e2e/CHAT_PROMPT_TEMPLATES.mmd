@@ -1,0 +1,20 @@
+flowchart TD
+    B1([Create or continue with generate_prompt]) --> B2[Save system rows as before: a record of what the chat started with]
+    B2 --> B3([Message arrives at the worker])
+    B3 --> B4[Load only rows after the summary: saved system rows are not loaded]
+    B4 --> B5[Read the instruction and the active chat_assistant templates]
+    B5 --> B6{"Prompt mode? flag set, or an earlier reply has will_generate_prompt or has_generation_prompt"}
+    B6 -- yes --> B7[Add the active enhance_prompt templates]
+    B6 -- no --> B8
+    B7 --> B8[Drop repeated texts, then send: system messages, params, summary, turns, new message]
+    ED([Admin edits a template]) --> B5
+    ED --> B7
+    T1([Transfer knowledge]) --> T2[Copy summary, params and the saved rows as before]
+    T2 --> B3
+    RS([Resend]) --> B3
+    B8 --> OK[Every chat, old or new, uses the latest text on its next message]
+
+    classDef new fill:#dfd,stroke:#080
+    classDef chg fill:#ffe9b3,stroke:#b80
+    class B5,B6,B7,OK new
+    class B4,B8 chg

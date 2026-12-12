@@ -1,15 +1,16 @@
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, AsyncGenerator, Optional
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from log import logging
 from schemas.format.openrouter import Message, TransferKnowledgeResponse
 from services.chat_assistants import call_chat_completions, default_max_completion_tokens, max_token_model
 from services.chat_transcript import build_transcript
-from services.compacting import needs_compact, split_into_chunks
+from services.compacting import needs_compact, next_attempt_delay, split_into_chunks
 from services.mysql import get_usd_rate
 from services.mysql.model import (
     DfEngineApiKeys,
@@ -23,8 +24,10 @@ from services.repository.bubble_compacts import BubbleCompactRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.model_options import ModelOptionRepository
 from services.token_estimate import estimate_completion_token
+from utils import local_time
 from static.variables.chat_assistant import (
     COMPACT_INSTRUCTION,
+    COMPACT_LEASE_SECONDS,
     COMPACT_PROGRESS_END,
     COMPACT_PROGRESS_START,
     PREVIOUS_SUMMARY_PREFIX,
@@ -94,40 +97,70 @@ async def plan_compact(db: AsyncSession, session_id: int, up_to_row_id: int) -> 
 
 
 async def claim_compacting(db: AsyncSession, session_id: int) -> bool:
-    """Takes the chat for compaction. SELECT ... FOR UPDATE makes the check and the set one atomic step: of two runs
-    for the same chat only one gets True, the other sees the flag already set and must skip. The row lock lasts only
-    for this step; the flag is what keeps the chat taken during the long model call."""
-    is_compacting = (
-        await db.execute(
-            select(DfEngineChatSessions.is_compacting)  # type: ignore
-            .where(DfEngineChatSessions.id == session_id)  # type: ignore
-            .with_for_update()
+    """Takes the chat for compaction in one conditional UPDATE: of two runs for the same chat only one changes the
+    row (rowcount 1), the other must skip. No row lock is held during the long model call; the flag plus its start
+    time is the lease. A chat is free when no run holds it, when the holder's lease ran out (a dead worker), and when
+    it is not waiting out a failed compaction (`compact_next_attempt_at`)."""
+    now = local_time()
+    result = await db.execute(
+        update(DfEngineChatSessions)
+        .where(
+            DfEngineChatSessions.id == session_id,  # type: ignore
+            or_(
+                DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
+                DfEngineChatSessions.compacting_started_at.is_(None),  # type: ignore
+                DfEngineChatSessions.compacting_started_at < now - timedelta(seconds=COMPACT_LEASE_SECONDS),  # type: ignore
+            ),
+            or_(
+                DfEngineChatSessions.compact_next_attempt_at.is_(None),  # type: ignore
+                DfEngineChatSessions.compact_next_attempt_at <= now,  # type: ignore
+            ),
         )
-    ).scalar_one()
-    if is_compacting:
-        await db.rollback()  # lets go of the row lock
-        return False
-    await set_compacting(db, session_id, True)
-    return True
-
-
-async def set_compacting(db: AsyncSession, session_id: int, value: bool) -> None:
-    await db.execute(
-        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session_id).values(is_compacting=value)  # type: ignore
+        .values(is_compacting=True, compacting_started_at=now)
     )
+    await db.commit()
+    return result.rowcount == 1  # type: ignore
+
+
+async def release_compacting(db: AsyncSession, session_id: int, ok: Optional[bool] = None) -> None:
+    """Gives the chat back. `ok` True: the summary was written, the failure streak ends. `ok` False: it failed, so the
+    chat is left alone for a growing delay. None: nothing was compacted (not time yet), the streak stays as it is."""
+    values: dict[str, Any] = {"is_compacting": False, "compacting_started_at": None}
+    if ok:
+        values |= {"compact_fail_count": 0, "compact_next_attempt_at": None}
+    elif ok is False:
+        # Only the run that holds the chat writes the counter, so reading it first is safe
+        fail_count = (
+            await db.execute(
+                select(DfEngineChatSessions.compact_fail_count).where(DfEngineChatSessions.id == session_id)  # type: ignore
+            )
+        ).scalar_one() + 1
+        delay = next_attempt_delay(fail_count)
+        values |= {"compact_fail_count": fail_count, "compact_next_attempt_at": local_time() + timedelta(seconds=delay)}
+        logging.warning(
+            "compacting failed session_id=%s failures_in_a_row=%s next_try_in=%ss", session_id, fail_count, delay
+        )
+    await db.execute(update(DfEngineChatSessions).where(DfEngineChatSessions.id == session_id).values(**values))  # type: ignore
     await db.commit()
 
 
+@dataclass
+class Outcome:
+    ok: bool = False
+
+
 @asynccontextmanager
-async def compacting_progress(db: AsyncSession, payload: dict[str, Any]) -> AsyncGenerator[None, None]:
+async def compacting_progress(db: AsyncSession, payload: dict[str, Any]) -> AsyncGenerator[Outcome, None]:
     """Drives the FE loading bar around one compaction run: START on entry, END on exit.
-    A failure is logged and swallowed (status failed): chat answering goes on, and the next run compacts again.
-    The chat itself is already claimed by the caller (claim_compacting)."""
+    A failure is logged and swallowed (status failed, `outcome.ok` stays False): chat answering goes on, and the
+    caller backs the chat off. The chat itself is already claimed by the caller (claim_compacting)."""
+    outcome = Outcome()
     session_uid = payload["session_uid"]
     send_compacting_session("on_progress", session_uid, COMPACT_PROGRESS_START)
     status = "failed"
     try:
-        yield
+        yield outcome
+        outcome.ok = True
         status = "success"
     except Exception:
         logging.exception("compacting failed session_id=%s", payload["session_id"])
@@ -212,7 +245,8 @@ async def compact_rows(
     return new_summary
 
 
-async def run_compact(db: AsyncSession, payload: dict[str, Any], plan: CompactPlan, compact_type: str) -> None:
-    """The normal case: one call for everything after the latest summary."""
-    async with compacting_progress(db, payload):
+async def run_compact(db: AsyncSession, payload: dict[str, Any], plan: CompactPlan, compact_type: str) -> bool:
+    """The normal case: one call for everything after the latest summary. True when the summary was written."""
+    async with compacting_progress(db, payload) as outcome:
         await compact_rows(db, payload, plan, plan.summary, plan.chunks[0], compact_type)
+    return outcome.ok

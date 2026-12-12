@@ -16,7 +16,7 @@ Applied everywhere in the app.
 
 | File | Used when |
 |---|---|
-| `chatbot.md` | System prompt of every new chat assistant session (feature `chat_assistant`, not attached to a menu) |
+| `chatbot.md` | System prompt of the chat assistant (feature `chat_assistant`, not attached to a menu). Read live on every message, so an edit applies to every chat at once; see [e2e/CHAT_PROMPT_TEMPLATES.md](e2e/CHAT_PROMPT_TEMPLATES.md) |
 
 ## Element page
 
