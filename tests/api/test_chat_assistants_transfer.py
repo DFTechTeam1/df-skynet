@@ -1,8 +1,10 @@
+from datetime import timedelta
 import pytest
 from sqlalchemy import select, update
 from services.mysql.factory.df_engine_bubble_compacts import DfEngineBubbleCompactsFactory
 from services.mysql.model import DfEngineBubbleCompacts, DfEngineChatAssistants, DfEngineChatSessions
 from tests.helpers import make_chat_session
+from utils import local_time
 
 
 def _url(session):
@@ -97,18 +99,35 @@ async def test_transfer_of_a_full_chat_without_a_summary_is_422(
     assert resp.status_code == 422 and chat_calls.events == []
 
 
+async def _set_compacting(db_session, session, started_at):
+    await db_session.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session.id)  # type: ignore
+        .values(is_compacting=True, compacting_started_at=started_at)
+    )
+    await db_session.commit()
+
+
 @pytest.mark.asyncio
 async def test_transfer_while_the_chat_is_compacting_is_422(
     authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
 ):
     model = await chat_settings(max_chat_messages=2)
     session, _ = _full_chat(chat_ctx, user_id, model)
-    await db_session.execute(
-        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(is_compacting=True)  # type: ignore
-    )
-    await db_session.commit()
+    await _set_compacting(db_session, session, local_time())  # a fresh lease
     resp = await authed_client.call("POST", _url(session), raise_for_status=False)
     assert resp.status_code == 422 and chat_calls.events == []
+
+
+@pytest.mark.asyncio
+async def test_transfer_is_not_blocked_by_a_compaction_whose_worker_died(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    model = await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id, model)
+    await _set_compacting(db_session, session, local_time() - timedelta(hours=1))  # the lease ran out
+    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
+    assert resp.status_code == 200
 
 
 @pytest.mark.asyncio

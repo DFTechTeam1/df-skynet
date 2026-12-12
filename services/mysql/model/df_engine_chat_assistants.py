@@ -44,6 +44,11 @@ class DfEngineChatAssistants(SQLModel, table=True):
     )
     apikeyable_id: Optional[int] = Field(default=None, sa_column=Column(BIGINT(unsigned=True), nullable=True))
     apikeyable_type: Optional[str] = Field(default=None, sa_column=Column(String(255), nullable=True))
+    reply_to_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BIGINT(unsigned=True), ForeignKey("df_engine_chat_assistants.id"), nullable=True, unique=True),
+    )
+    answer_started_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))
     prompt_tokens: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
     estimated_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))
     actual_completion_token: float = Field(default=0, sa_column=Column(DOUBLE, nullable=False, server_default="0"))

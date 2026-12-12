@@ -1,12 +1,13 @@
 import json
 import asyncio
+import signal
 import sys
 from typing import Any, Awaitable, Callable
 from aio_pika import connect_robust
 from aio_pika.abc import AbstractChannel, AbstractIncomingMessage
 from apps.secret import RABBITMQ_URL
 from log import logging
-from services.rmq.handlers.chat_assistant import run_chat_assistant
+from services.rmq.handlers.chat_assistant import already_answered, run_chat_assistant
 from services.rmq.handlers.chat_failed import mark_chat_failed
 from services.rmq.handlers.compact_queue import handle_compact, queue_post_compact
 from services.rmq.handlers.prompt_validation import run_prompt_guardrail
@@ -28,20 +29,35 @@ async def consume(
     queue_name: str, handler: Handler, prefetch: int, on_dead: OnDead | None = None, max_retries: int = MAX_RETRIES
 ) -> None:
     # Listen to the queue and give every message to `handler`, at most `prefetch` at a time,
-    # retrying a failed message up to `max_retries` times
+    # retrying a failed message up to `max_retries` times. On SIGTERM (a deploy or restart) stop taking new
+    # messages and let the ones in flight finish, so a paid model call is not thrown away.
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
     connection = await connect_robust(url=RABBITMQ_URL)
     async with connection:
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=prefetch)
         queue = await channel.declare_queue(queue_name, durable=True)
         await channel.declare_queue(failed_queue_name(queue_name), durable=True)
+        in_flight: set[asyncio.Task[Any]] = set()
 
         async def on_message(message: AbstractIncomingMessage) -> None:
-            await process(channel, message, queue_name, handler, on_dead, max_retries)
+            task = asyncio.current_task()
+            in_flight.add(task)  # type: ignore
+            try:
+                await process(channel, message, queue_name, handler, on_dead, max_retries)
+            finally:
+                in_flight.discard(task)  # type: ignore
 
-        await queue.consume(on_message)
+        consumer_tag = await queue.consume(on_message)
         logging.info("consuming %s (parallel=%s, max_retries=%s)", queue_name, prefetch, max_retries)
-        await asyncio.Future()
+        await stop.wait()
+        logging.info("stopping %s: finishing %s message(s) in flight", queue_name, len(in_flight))
+        await queue.cancel(consumer_tag)
+        await asyncio.gather(*in_flight, return_exceptions=True)
 
 
 async def process(
@@ -87,6 +103,11 @@ async def dead_letter(
 
 
 async def dispatch_chat(payload: dict[str, Any]) -> None:
+    # A message that already has a reply (redelivered after its worker saved the reply but before the ack) is done
+    if await already_answered(payload["chat_id"]):
+        logging.info("chat message already answered, skipping chat_id=%s", payload["chat_id"])
+        return
+
     if payload.get("prompt_validations"):
         is_prompt_allowed = await run_prompt_guardrail(payload)
 

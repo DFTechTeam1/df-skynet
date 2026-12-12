@@ -18,3 +18,20 @@ async def test_update_topic_of_another_users_session_is_403(authed_client, chat_
         "PATCH", f"/api/chat-assistants/{session.uid}", json={"topic": "x"}, raise_for_status=False
     )
     assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_update_topic_collapses_newlines_and_repeated_spaces(authed_client, chat_ctx, user_id):
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi")])
+    resp = await authed_client.call("PATCH", f"/api/chat-assistants/{session.uid}", json={"topic": "  a\n\n b   c  "})
+    assert resp.json()["data"]["topic"] == "a b c"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topic", ["", "   ", "\n\t "])
+async def test_update_topic_with_nothing_but_whitespace_is_422(authed_client, chat_ctx, user_id, topic):
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi")])
+    resp = await authed_client.call(
+        "PATCH", f"/api/chat-assistants/{session.uid}", json={"topic": topic}, raise_for_status=False
+    )
+    assert resp.status_code == 422

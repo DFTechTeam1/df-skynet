@@ -18,6 +18,7 @@ from schemas.format.openrouter import ChatAssistantResponse, PromptGuardrailResp
 from schemas.payload.chat_assistants import ContinueSessionPayload, CreateNewSessionPayload, UpdateSessionPayload
 from middlewares.lang import current_lang
 from services.pusher import send_chat_insertion
+from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
 from services.rmq.publisher import publish_message
 from static.variables.chat_assistant import (
     PROMPT_VALIDATION_INSTRUCTION,
@@ -36,7 +37,11 @@ from schemas.format.chat_assistants import (
 )
 from schemas.format.openrouter import Attachment, Message, is_video
 from schemas.payload.admin_settings import ChatAssistantSettings
-from services.compacting import build_params_prompt, check_transfer_allowed
+from services.compacting import (
+    build_params_prompt,
+    check_transfer_allowed,
+    lease_held,
+)
 from utils import local_time
 from utils.formatter import format_udin_url, format_user_employees
 from services.mysql import query
@@ -134,7 +139,7 @@ class ChatAssistantsController(CoreDependencies):
                     DfEngineChatSessions.archieved_at,
                 ),
                 filters=tuple(filters),
-                order_by=(DfEngineChatSessions.created_at.desc(),),  # type: ignore
+                order_by=(DfEngineChatSessions.updated_at.desc(), DfEngineChatSessions.id.desc()),  # type: ignore
                 limit=itemsPerPage,
                 offset=(page - 1) * itemsPerPage,
                 fetch_one=False,
@@ -704,7 +709,9 @@ class ChatAssistantsController(CoreDependencies):
             logging.info(f"{log_prefix} session created: uid={session_uid}")
 
             # Insert Chat Messages
-            # One ordered list of system prompts: stored in DB (for replay) and sent to the model.
+            # One ordered list of system prompts, saved as a record of what the chat started with.
+            # ponytail: the worker no longer reads these rows, it sends the live templates (chat_context.py); drop this
+            # insert (and the guideline and transfer copies below) once nothing needs the record.
             system_texts = [CHAT_ASSISTANT_INSTRUCTION.strip(), *prompts]
 
             system_chats = [
@@ -816,7 +823,18 @@ class ChatAssistantsController(CoreDependencies):
 
             await self.db.commit()
             send_chat_insertion("success", str(new_session.uid), user_chat.uid)
-            await publish_message(consumer_payload)
+            try:
+                await publish_message(consumer_payload)
+            except ServiceError:
+                # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await self.db.execute(
+                    update(DfEngineChatAssistants)
+                    .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
+                    .values(status_code=FAILED_STATUS_CODE)
+                )
+                await self.db.commit()
+                send_chat_insertion("success", str(new_session.uid), user_chat.uid)
+                raise
             response.data = new_session.uid
         except BaseError:
             raise
@@ -1043,6 +1061,7 @@ class ChatAssistantsController(CoreDependencies):
                         DfEngineChatSessions.created_by,  # type: ignore
                         DfEngineChatSessions.archieved_at,  # type: ignore
                         DfEngineChatSessions.is_compacting,  # type: ignore
+                        DfEngineChatSessions.compacting_started_at,  # type: ignore
                         DfEngineChatSessions.params,  # type: ignore
                         DfEngineChatSessions.project_id,  # type: ignore
                         DfEngineChatSessions.menu_id,  # type: ignore
@@ -1072,7 +1091,8 @@ class ChatAssistantsController(CoreDependencies):
                 raise AuthorizationError(message="chat_assistant_not_owner")
             if session["archieved_at"]:
                 raise DataValidationError(message="chat_assistant_archived")
-            if session["is_compacting"]:
+            # Compacting: only a fresh lease counts, the flag a dead worker left behind runs out by itself
+            if lease_held(session["is_compacting"], session["compacting_started_at"], local_time()):
                 logging.warning(f"{log_prefix} chat is being compacted")
                 raise DataValidationError(message="chat_assistant_compacting_in_progress")
 
@@ -1125,6 +1145,12 @@ class ChatAssistantsController(CoreDependencies):
             if total_messages >= max_chat_messages:
                 logging.warning(f"{log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
+
+            # One message at a time: the last message of the chat is still waiting for its reply
+            last_turn = next((row for row in reversed(history_rows) if row["role"] in ("user", "assistant")), None)
+            if last_turn and last_turn["role"] == "user" and (last_turn["status_code"] or 200) == 200:
+                logging.warning(f"{log_prefix} the previous message has no reply yet")
+                raise DataValidationError(message="chat_assistant_message_in_progress")
 
             # Load project with its PICs, their main API keys, and approved transfers
             project = await self.project_repo.get_project(
@@ -1488,6 +1514,7 @@ class ChatAssistantsController(CoreDependencies):
                     if mapping.df_engine_prompt_templates.is_active
                 ]
 
+            # ponytail: saved as a record only; the worker sends the live guidelines (see create session)
             new_system_chats = [
                 DfEngineChatAssistants(
                     session_id=session["id"],
@@ -1563,8 +1590,8 @@ class ChatAssistantsController(CoreDependencies):
                 ]
                 guardrail_messages.append(user_message)
 
-            # Only the new message goes here. The worker adds the system prompts (including the ones saved above),
-            # the latest summary and the rows written after it.
+            # Only the new message goes here. The worker adds the live system prompts (read from the templates,
+            # not the rows saved above), the latest summary and the rows written after it.
             content_messages = [
                 user_message,
                 *(
@@ -1596,7 +1623,18 @@ class ChatAssistantsController(CoreDependencies):
             await self.db.commit()
             send_chat_insertion("success", str(session_uid), user_chat_uid)
             # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
-            await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
+            try:
+                await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
+            except ServiceError:
+                # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await self.db.execute(
+                    update(DfEngineChatAssistants)
+                    .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
+                    .values(status_code=FAILED_STATUS_CODE)
+                )
+                await self.db.commit()
+                send_chat_insertion("success", str(session_uid), user_chat_uid)
+                raise
             response.data = user_chat_uid
         except BaseError:
             raise
@@ -1692,6 +1730,7 @@ class ChatAssistantsController(CoreDependencies):
                         DfEngineChatSessions.created_by,  # type: ignore
                         DfEngineChatSessions.archieved_at,  # type: ignore
                         DfEngineChatSessions.is_compacting,  # type: ignore
+                        DfEngineChatSessions.compacting_started_at,  # type: ignore
                         DfEngineChatSessions.project_id,  # type: ignore
                         DfEngineChatSessions.menu_id,  # type: ignore
                     ),
@@ -1719,7 +1758,8 @@ class ChatAssistantsController(CoreDependencies):
                 raise AuthorizationError(message="chat_assistant_not_owner")
             if session["archieved_at"]:
                 raise DataValidationError(message="chat_assistant_archived")
-            if session["is_compacting"]:
+            # Compacting: only a fresh lease counts, the flag a dead worker left behind runs out by itself
+            if lease_held(session["is_compacting"], session["compacting_started_at"], local_time()):
                 logging.warning(f"{log_prefix} chat is being compacted")
                 raise DataValidationError(message="chat_assistant_compacting_in_progress")
 
@@ -2138,7 +2178,18 @@ class ChatAssistantsController(CoreDependencies):
             await self.db.commit()
             send_chat_insertion("success", str(session_uid), user_chat_uid)
             # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
-            await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
+            try:
+                await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
+            except ServiceError:
+                # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await self.db.execute(
+                    update(DfEngineChatAssistants)
+                    .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
+                    .values(status_code=FAILED_STATUS_CODE)
+                )
+                await self.db.commit()
+                send_chat_insertion("success", str(session_uid), user_chat_uid)
+                raise
             response.data = user_chat_uid
         except BaseError:
             raise
@@ -2177,6 +2228,7 @@ class ChatAssistantsController(CoreDependencies):
                         DfEngineChatSessions.menu_id,  # type: ignore
                         DfEngineChatSessions.params,  # type: ignore
                         DfEngineChatSessions.is_compacting,  # type: ignore
+                        DfEngineChatSessions.compacting_started_at,  # type: ignore
                     ),
                     selectinload(DfEngineChatSessions.chat_assistants).options(  # type: ignore
                         load_only(
@@ -2226,7 +2278,7 @@ class ChatAssistantsController(CoreDependencies):
             check_transfer_allowed(
                 total_success=total_success,
                 max_messages=chat_assistant_settings["value"]["max_chat_messages"],
-                is_compacting=session["is_compacting"],
+                is_compacting=lease_held(session["is_compacting"], session["compacting_started_at"], local_time()),
                 has_summary=latest is not None,
             )
 
@@ -2241,7 +2293,7 @@ class ChatAssistantsController(CoreDependencies):
             self.db.add(new_session)
             await self.db.flush()
 
-            # The old chat's system prompts, in order
+            # The old chat's system prompts, in order. ponytail: a record only; the new chat's worker reads the live templates
             system_chats = [
                 DfEngineChatAssistants(
                     session_id=new_session.id,
