@@ -2,7 +2,9 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 from schemas.format.base import ActionMeta, TimezoneMeta, UserMeta
 from schemas.payload.admin_settings import ChatAssistantSettings
+from services.compacting import is_locked
 from schemas.format.openrouter import Attachment, Message
+from utils import local_time
 from utils.formatter import format_datetime, format_udin_url, format_user_employees
 
 MESSAGE_SUCCESS_STYLE = {"icon": "mdi-check-circle", "color": "green"}
@@ -36,18 +38,23 @@ class ChatSession(TimezoneMeta):
     topic: str = Field(...)
     action: ChatSessionAction = Field(default_factory=ChatSessionAction)
     is_compacting: bool = Field(False)
+    is_locked: bool = Field(False)
 
     # Excluded key
     favourited_at: Optional[str] = Field(default=None, exclude=True)
 
     @classmethod
     def format(cls, result: dict[str, Any], settings: ChatAssistantSettings = ChatAssistantSettings()):
-        session = super().format(result)
+        # Locked = the compaction retries are used up and the wait after the last one is still running
+        locked = is_locked(result.get("compact_fail_count", 0), result.get("compact_next_attempt_at"), local_time())
+        session = super().format({**result, "is_compacting": bool(result.get("is_compacting")), "is_locked": locked})
         attachments_full = result.get("total_unique_attachments", 0) >= settings.max_unique_attachments
         session.action.can_send_attachment = not attachments_full
+        # Transfer needs a chat that is full or locked and not being compacted (same guards as the transfer endpoint).
+        # A full attachment limit only blocks uploads: the user can keep chatting.
         session.action.can_transfer_knowledge = (
-            attachments_full or result.get("total_messages", 0) >= settings.max_chat_messages
-        )
+            result.get("total_messages", 0) >= settings.max_chat_messages or locked
+        ) and not session.is_compacting
         session.action.can_set_archieve = result.get("archieved_at") is None
         return session
 

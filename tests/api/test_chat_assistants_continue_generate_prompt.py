@@ -124,9 +124,7 @@ async def test_yes_without_an_enhance_prompt_feature_is_404(
     authed_client, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
 ):
     await chat_settings()
-    monkeypatch.setattr(
-        "apps.controller.chat_assistants.FeatureTypes", type("F", (), {"enhance_prompt": "no_such_type"})
-    )
+    monkeypatch.setattr("services.chat_continue.FeatureTypes", type("F", (), {"enhance_prompt": "no_such_type"}))
     session, _ = _asked_chat(chat_ctx, user_id)
     resp = await _post(authed_client, session)
     assert resp.status_code == 404 and chat_calls.events == []
@@ -322,7 +320,7 @@ async def test_continue_generate_prompt_answers_500_when_the_publish_fails(
     async def boom(message, queue_name=None):
         raise RuntimeError("queue down")
 
-    monkeypatch.setattr("apps.controller.chat_assistants.publish_message", boom)
+    monkeypatch.setattr("services.chat_continue.publish_message", boom)
     await chat_settings()
     session, _ = _asked_chat(chat_ctx, user_id)
     resp = await _post(authed_client, session)

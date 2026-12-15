@@ -1,8 +1,12 @@
+"""POST /chat-assistants/{session_uid}/transfer-knowledge: the request side. It checks, queues one job and returns no
+data; the compact consumer does the rest (see test_transfer_knowledge_worker.py)."""
+
 from datetime import timedelta
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
+from middlewares.lang import resolve_message
 from services.mysql.factory.df_engine_bubble_compacts import DfEngineBubbleCompactsFactory
-from services.mysql.model import DfEngineBubbleCompacts, DfEngineChatAssistants, DfEngineChatSessions
+from services.mysql.model import DfEngineBubbleCompacts, DfEngineChatSessions
 from tests.helpers import make_chat_session
 from utils import local_time
 
@@ -11,123 +15,52 @@ def _url(session):
     return f"/api/chat-assistants/{session.uid}/transfer-knowledge"
 
 
-@pytest.mark.asyncio
-async def test_transfer_with_nothing_answered_is_422(authed_client, chat_ctx, chat_settings, user_id, chat_calls):
-    """422; a chat with no answered message has nothing to carry over, whatever its size."""
-    await chat_settings()
-    session, _ = make_chat_session(chat_ctx, user_id, [("system", "rules")])
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 422 and chat_calls.events == []
-
-
-@pytest.mark.asyncio
-async def test_transfer_of_a_chat_that_is_not_full_yet_is_422(
-    authed_client, chat_ctx, chat_settings, user_id, chat_calls
-):
-    """Knowledge can only be transferred once the chat reached its message limit; nothing is published."""
-    await chat_settings()
-    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 422 and "not full yet" in resp.text
-    assert chat_calls.insertions == [] and chat_calls.events == []
-
-
-def _full_chat(chat_ctx, user_id, model, summary=True):
+def _full_chat(chat_ctx, user_id, **extra):
     """A chat holding 2 answered messages (the limit set by `chat_settings(max_chat_messages=2)`) behind 2 system rows."""
-    session, rows = make_chat_session(
-        chat_ctx, user_id, [("system", "rules"), ("system", "guidelines"), ("user", "hi"), ("assistant", "hello")]
+    return make_chat_session(
+        chat_ctx,
+        user_id,
+        [("system", "rules"), ("system", "guidelines"), ("user", "hi"), ("assistant", "hello")],
+        **extra,
     )
-    if summary:
-        DfEngineBubbleCompactsFactory.create(
-            session_id=session.id,
-            content="the summary",
-            type="PRE",
-            triggered_by=rows[-1].id,
-            latest_row_id=rows[-1].id,
-            apikeyable_id=1,
-            apikeyable_type="DfEngineApiKeys",
-            model_id=model.id,
-            actual_completion_token=7,
-        )
-    return session, rows
 
 
-@pytest.mark.asyncio
-async def test_transfer_copies_the_system_prompts_and_the_latest_summary_without_publishing(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
-):
-    """200; the new session is ready at once: same system rows, params and a copy of the summary. Nothing is queued."""
-    model = await chat_settings(max_chat_messages=2)
-    session, _ = _full_chat(chat_ctx, user_id, model)
-    await db_session.execute(
-        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(params={"ratio": "16:9"})  # type: ignore
-    )
-    await db_session.commit()
-    resp = await authed_client.call("POST", _url(session))
-    assert chat_calls.insertions == [] and chat_calls.events == []
-
-    new = (
-        await db_session.execute(select(DfEngineChatSessions).where(DfEngineChatSessions.uid == resp.json()["data"]))  # type: ignore
-    ).scalar_one()
-    assert (new.project_id, new.menu_id, new.params) == (session.project_id, session.menu_id, {"ratio": "16:9"})
-    rows = (
-        (
-            await db_session.execute(
-                select(DfEngineChatAssistants)
-                .where(DfEngineChatAssistants.session_id == new.id)
-                .order_by(DfEngineChatAssistants.id)  # type: ignore
-            )
-        )
-        .scalars()
-        .all()
-    )
-    assert [(r.role, r.content) for r in rows] == [("system", "rules"), ("system", "guidelines")]
-    compact = (
-        await db_session.execute(select(DfEngineBubbleCompacts).where(DfEngineBubbleCompacts.session_id == new.id))  # type: ignore
-    ).scalar_one()
-    assert compact.content == "the summary" and compact.type == "XFER" and compact.actual_completion_token == 7
-    assert compact.latest_row_id == rows[-1].id  # the new chat's own rows come after the copied summary
+async def _post(authed_client, session):
+    return await authed_client.call("POST", _url(session), raise_for_status=False)
 
 
-@pytest.mark.asyncio
-async def test_transfer_of_a_full_chat_without_a_summary_is_422(
-    authed_client, chat_ctx, chat_settings, user_id, chat_calls
-):
-    model = await chat_settings(max_chat_messages=2)
-    session, _ = _full_chat(chat_ctx, user_id, model, summary=False)
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 422 and chat_calls.events == []
-
-
-async def _set_compacting(db_session, session, started_at):
-    await db_session.execute(
-        update(DfEngineChatSessions)
-        .where(DfEngineChatSessions.id == session.id)  # type: ignore
-        .values(is_compacting=True, compacting_started_at=started_at)
-    )
+async def _set(db_session, session, **values):
+    await db_session.execute(update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(**values))  # type: ignore
     await db_session.commit()
 
 
-@pytest.mark.asyncio
-async def test_transfer_while_the_chat_is_compacting_is_422(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
-):
-    model = await chat_settings(max_chat_messages=2)
-    session, _ = _full_chat(chat_ctx, user_id, model)
-    await _set_compacting(db_session, session, local_time())  # a fresh lease
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 422 and chat_calls.events == []
+async def _sessions(db_session):
+    await db_session.commit()
+    return (await db_session.execute(select(func.count()).select_from(DfEngineChatSessions))).scalar()  # type: ignore
+
+
+# ---- who may transfer, and when -----------------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_transfer_is_not_blocked_by_a_compaction_whose_worker_died(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+async def test_transfer_by_non_owner_is_403(authed_client, chat_ctx, chat_settings, other_user_id, chat_calls):
+    await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, other_user_id)
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 403 and chat_calls.published == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("messages", [[("system", "rules")], [("user", "hi"), ("assistant", "hello")]])
+async def test_transfer_of_a_chat_that_is_not_full_and_not_locked_is_422(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls, messages
 ):
-    model = await chat_settings(max_chat_messages=2)
-    session, _ = _full_chat(chat_ctx, user_id, model)
-    await _set_compacting(db_session, session, local_time() - timedelta(hours=1))  # the lease ran out
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 200
+    """Nothing answered, or answered but under the limit: there is nothing to carry over yet."""
+    await chat_settings(max_chat_messages=5)
+    session, _ = make_chat_session(chat_ctx, user_id, messages)
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 422 and chat_calls.published == []
+    assert resp.json()["message"].startswith("This chat can't be transferred yet")
 
 
 @pytest.mark.asyncio
@@ -136,13 +69,132 @@ async def test_transfer_without_chat_limits_is_422(authed_client, chat_ctx, user
 
     await clear_setting_state(db_session)
     session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 422 and chat_calls.events == []
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 422 and chat_calls.published == []
+    assert resp.json()["message"] == resolve_message("chat_assistant_settings_not_configured", "en")
 
 
 @pytest.mark.asyncio
-async def test_transfer_by_non_owner_is_403(authed_client, chat_ctx, chat_settings, other_user_id, chat_calls):
-    await chat_settings()
-    session, _ = make_chat_session(chat_ctx, other_user_id, [("user", "hi"), ("assistant", "hello")])
-    resp = await authed_client.call("POST", _url(session), raise_for_status=False)
-    assert resp.status_code == 403 and chat_calls.events == []
+async def test_transfer_of_a_full_chat_queues_one_job_and_returns_no_data(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    """200 with no data; nothing is created and the chat is not touched: the worker claims it and does everything."""
+    await chat_settings(max_chat_messages=2)
+    session, rows = _full_chat(chat_ctx, user_id)
+    before = await _sessions(db_session)
+
+    resp = await _post(authed_client, session)
+
+    assert resp.status_code == 200 and resp.json()["data"] is None
+    [message] = chat_calls.published
+    assert message["compact_type"] == "XFER" and message["lang"] == "en" and message["user_id"] == int(user_id)
+    assert message["session_id"] == session.id and message["session_uid"] == str(session.uid)
+    assert message["up_to_row_id"] == message["chat_id"] == rows[-1].id  # everything written so far
+    assert message["api_key"]["id"] and message["api_key"]["key"] and message["model"] is None
+    assert await _sessions(db_session) == before  # no session yet
+    db_session.expire_all()
+    chat = (
+        await db_session.execute(select(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id))
+    ).scalar_one()  # type: ignore
+    assert chat.is_compacting is False  # the worker claims it, so its heartbeat exists from the first moment
+
+
+@pytest.mark.asyncio
+async def test_an_archived_full_chat_can_still_be_transferred(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id, archieved=True)
+    assert (await _post(authed_client, session)).status_code == 200 and len(chat_calls.published) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "count, hours, status_code",
+    [
+        (3, 3, 200),  # locked: the retries are used up and the wait is still running
+        (5, 3, 200),  # old data above 3 is locked the same way
+        (3, -1, 422),  # the wait is over: the next message retries instead
+        (2, 3, 422),  # a retry is left
+        (0, 0, 422),  # never failed, not full
+    ],
+)
+async def test_a_chat_locked_by_failed_compactions_can_be_transferred_before_it_is_full(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, count, hours, status_code
+):
+    await chat_settings(max_chat_messages=500)
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    if count:
+        await _set(
+            db_session,
+            session,
+            compact_fail_count=count,
+            compacting_started_at=local_time(),
+            compact_next_attempt_at=local_time() + timedelta(hours=hours),
+        )
+    resp = await _post(authed_client, session)
+    assert resp.status_code == status_code
+    assert len(chat_calls.published) == (1 if status_code == 200 else 0)
+
+
+@pytest.mark.asyncio
+async def test_transfer_while_the_chat_is_compacting_is_422(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id)
+    await _set(db_session, session, is_compacting=True, compacting_started_at=local_time())
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 422 and chat_calls.published == []
+    assert resp.json()["message"] == resolve_message("chat_assistant_compacting_in_progress", "en")
+
+
+# ---- the project must still be able to pay ------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_project_over_its_cost_limit_cannot_transfer(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    """The same cost check as continue: the summaries of the chat itself count too."""
+    model = await chat_settings(max_chat_messages=2)
+    session, rows = _full_chat(chat_ctx, user_id)
+    compact = DfEngineBubbleCompactsFactory.create(
+        session_id=session.id,
+        content="summary",
+        type="PRE",
+        triggered_by=1,
+        latest_row_id=1,
+        apikeyable_id=1,
+        apikeyable_type="DfEngineApiKeys",
+        model_id=model.id,
+        cost=999_999,
+    )
+    try:
+        resp = await _post(authed_client, session)
+        assert resp.status_code == 422 and chat_calls.published == []
+        assert resolve_message("project_cost_limit_exceeded", "en").split("{")[0] in resp.json()["message"]
+    finally:
+        await db_session.execute(delete(DfEngineBubbleCompacts).where(DfEngineBubbleCompacts.id == compact.id))  # type: ignore
+        await db_session.commit()
+
+
+# ---- the queue ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_transfer_when_the_queue_is_down_answers_503_and_creates_nothing(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
+):
+    from error import ServiceError
+
+    await chat_settings(max_chat_messages=2)
+    session, _ = _full_chat(chat_ctx, user_id)
+
+    async def down(message, queue_name=None):
+        raise ServiceError(status_code=503, message="chat_queue_unavailable")
+
+    monkeypatch.setattr("services.chat_transfer.publish_message", down)
+    before = await _sessions(db_session)
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 503 and await _sessions(db_session) == before

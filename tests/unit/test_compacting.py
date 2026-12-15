@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+from utils import local_time
 from services.compacting import needs_compact, split_into_chunks
 
 TOKENS = [10, 122, 132, 278, 200, 280, 192, 230, 300, 30, 20, 20]  # ids 1..12 of the sample chat
@@ -43,6 +45,7 @@ def test_small_delta_is_one_chunk():
 
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from error import DataValidationError
 from services.compacting import check_transfer_allowed
@@ -51,9 +54,9 @@ from services.compacting import check_transfer_allowed
 @pytest.mark.parametrize(
     "args, message",
     [
-        ((19, 20, False, True), "chat_assistant_transfer_not_ready"),
-        ((20, 20, True, True), "chat_assistant_compacting_in_progress"),
-        ((20, 20, False, False), "chat_assistant_transfer_no_summary"),
+        ((19, 20, False, False), "chat_assistant_transfer_not_ready"),
+        ((20, 20, False, True), "chat_assistant_compacting_in_progress"),
+        ((5, 20, True, True), "chat_assistant_compacting_in_progress"),
     ],
 )
 def test_transfer_guard_blocks(args, message):
@@ -62,8 +65,9 @@ def test_transfer_guard_blocks(args, message):
     assert exc.value.message == message
 
 
-def test_transfer_guard_allows_a_full_summarised_idle_chat():
-    check_transfer_allowed(20, 20, False, True)
+@pytest.mark.parametrize("total, locked", [(20, False), (5, True), (20, True)])
+def test_transfer_guard_allows_a_full_or_locked_idle_chat(total, locked):
+    check_transfer_allowed(total, 20, locked, False)
 
 
 import asyncio
@@ -124,49 +128,75 @@ def test_progress_reports_failed_and_rolls_back_when_the_body_raises(monkeypatch
     assert pushes == [("on_progress", "u", 0), ("failed", "u", 100)]
 
 
-def test_claim_is_one_conditional_update_and_wins_with_rowcount_1():
+def test_claim_is_one_conditional_update_and_returns_the_start_time_it_wrote():
     from sqlalchemy.dialects import mysql
 
     db = _Db(rowcount=1)
-    assert asyncio.run(compact_bubble.claim_compacting(db, 1)) is True
+    started_at = asyncio.run(compact_bubble.claim_compacting(db, 1))
+    assert started_at is not None
     sql = str(db.statements[0].compile(dialect=mysql.dialect()))
     assert sql.startswith("UPDATE") and "FOR UPDATE" not in sql  # no row lock during the model call
-    assert "compacting_started_at" in sql and "compact_next_attempt_at" in sql  # lease and backoff in the same step
+    assert "is_compacting" in sql and "compact_next_attempt_at" in sql  # the flag and the wait in the same step
+    assert "compact_fail_count" not in sql.split("WHERE")[1]  # a chat is retried once its wait is over, count or not
     assert db.committed == 1
 
 
-def test_claim_loses_when_another_run_holds_a_fresh_lease_or_the_chat_backs_off():
-    db = _Db(rowcount=0)
-    assert asyncio.run(compact_bubble.claim_compacting(db, 1)) is False
+def test_claim_loses_when_another_run_holds_the_chat_or_it_is_waiting_out_a_failure():
+    assert asyncio.run(compact_bubble.claim_compacting(_Db(rowcount=0), 1)) is None
 
 
-def _release(ok, fail_count=0):
+def test_the_transfer_claim_ignores_the_wait_after_a_failure():
+    from sqlalchemy.dialects import mysql
+
+    db = _Db(rowcount=1)
+    assert asyncio.run(compact_bubble.claim_compacting(db, 1, transfer=True)) is not None
+    where = str(db.statements[0].compile(dialect=mysql.dialect())).split("WHERE")[1]
+    assert "is_compacting" in where and "compact_next_attempt_at" not in where
+
+
+def _release(ok, fail_count=0, started_at=None):
     db = _Db(fail_count=fail_count)
-    asyncio.run(compact_bubble.release_compacting(db, 1, ok))
-    return db, db.statements[-1].compile().params
+    locked_now = asyncio.run(compact_bubble.release_compacting(db, 1, ok, started_at))
+    return db, db.statements[-1].compile().params, locked_now
 
 
-def test_a_successful_run_gives_the_chat_back_and_ends_the_failure_streak():
-    db, params = _release(True, fail_count=3)
-    assert params["is_compacting"] is False and params["compacting_started_at"] is None
-    assert params["compact_fail_count"] == 0 and params["compact_next_attempt_at"] is None
+def test_a_successful_run_gives_the_chat_back_and_clears_the_start_time_only_without_failures():
+    from sqlalchemy.dialects import mysql
+
+    db, params, locked_now = _release(True, fail_count=3)
+    sql = str(db.statements[-1].compile(dialect=mysql.dialect()))
+    assert params["is_compacting"] is False and locked_now is False
+    assert "CASE WHEN" in sql and "compact_fail_count" in sql.split("SET")[1]  # cleared only when the count is 0
     assert db.committed == 1
 
 
-def test_a_failed_run_counts_the_failure_and_delays_the_next_try():
-    from datetime import timedelta
-    from utils import local_time
+def test_a_failed_run_counts_the_failure_keeps_the_start_and_waits_one_hour_per_failure():
+    started = local_time()
+    _, params, locked_now = _release(False, fail_count=1, started_at=started)  # the 2nd failure in a row
+    assert params["is_compacting"] is False and params["compact_fail_count"] == 2 and locked_now is False
+    assert params["compacting_started_at"] == started  # kept, so the next attempt can always be explained
+    assert params["compact_next_attempt_at"] == started + timedelta(hours=2)
 
+
+def test_the_third_failure_locks_the_chat_and_says_so_once():
+    started = local_time()
+    _, params, locked_now = _release(False, fail_count=2, started_at=started)
+    assert params["compact_fail_count"] == 3 and locked_now is True
+    assert params["compact_next_attempt_at"] == started + timedelta(hours=3)
+    _, again, locked_again = _release(False, fail_count=3, started_at=started)  # a failed retry after the window
+    assert again["compact_fail_count"] == 3 and locked_again is False  # capped at 3, no second alert
+    assert again["compact_next_attempt_at"] == started + timedelta(hours=3)
+
+
+def test_a_failed_run_without_a_known_start_falls_back_to_now():
     before = local_time()
-    _, params = _release(False, fail_count=1)  # the 2nd failure in a row: 30s * 2^2
-    assert params["is_compacting"] is False and params["compact_fail_count"] == 2
-    wait = params["compact_next_attempt_at"] - before
-    assert timedelta(seconds=119) < wait < timedelta(seconds=125)
+    _, params, _ = _release(False, fail_count=0)
+    assert params["compacting_started_at"] >= before
 
 
-def test_a_run_that_had_nothing_to_compact_keeps_the_streak():
-    _, params = _release(None, fail_count=3)
-    assert "compact_fail_count" not in params and params["is_compacting"] is False
+def test_a_run_that_had_nothing_to_compact_releases_the_same_way():
+    _, params, locked_now = _release(None, fail_count=2)
+    assert params["is_compacting"] is False and locked_now is False and "compact_fail_count" not in params
 
 
 from services.rmq import consumer
@@ -236,9 +266,12 @@ def test_post_compacts_up_to_the_reply_and_hands_nothing_over(monkeypatch):
     assert published == []
 
 
+STARTED = datetime(2026, 12, 12, 10, 0, 0)
+
+
 def test_a_taken_chat_skips_planning_and_never_touches_the_flag(monkeypatch):
     async def taken(db, session_id):
-        return False
+        return None
 
     must_not_run = AsyncMock()
 
@@ -261,13 +294,14 @@ def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
     calls = []
 
     async def taken(db, session_id):
-        return True
+        return STARTED
 
     async def plan(*args):
         raise RuntimeError("db down")
 
-    async def release(db, session_id, ok):
-        calls.append(("release", ok))
+    async def release(db, session_id, ok, started_at):
+        calls.append(("release", ok, started_at))
+        return False
 
     class FakeSession:
         async def __aenter__(self):
@@ -281,7 +315,7 @@ def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
     monkeypatch.setattr(compact_queue, "release_compacting", release)
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     asyncio.run(compact_queue.compact_if_needed({"session_id": 1}, 5, "POST"))
-    assert calls == [("release", False)]  # a run that raises counts as a failed compaction
+    assert calls == [("release", False, STARTED)]  # a run that raises counts as a failed compaction
 
 
 from services.rmq.handlers.chat_context import unique_messages
@@ -320,7 +354,7 @@ def test_params_prompt_carries_the_values_as_json():
     assert '"resolution": "2K"' in text and '"aspect_ratio": "16:9"' in text
 
 
-def _build(monkeypatch, params, rows, chat=(), enhance=(), prompt_mode=False):
+def _build(monkeypatch, params, rows, chat=(), enhance=(), prompt_mode=False, inherited=()):
     seen = {}
 
     class FakeChatRepo:
@@ -351,6 +385,10 @@ def _build(monkeypatch, params, rows, chat=(), enhance=(), prompt_mode=False):
     async def mode(db, payload):
         return prompt_mode
 
+    async def inherited_summaries(db, payload):
+        return [{"role": "system", "content": text} for text in inherited]
+
+    monkeypatch.setattr(chat_context, "transferred_summaries", inherited_summaries)
     monkeypatch.setattr(chat_context, "ChatAssistantRepository", FakeChatRepo)
     monkeypatch.setattr(chat_context, "ChatSessionRepository", FakeSessionRepo)
     monkeypatch.setattr(chat_context, "FeatureRepository", FakeFeatureRepo)
@@ -378,6 +416,21 @@ def test_the_chat_input_starts_with_the_live_instruction_and_chat_assistant_temp
     texts = _system_texts(messages)
     assert texts[1:] == ["template A", "template B"] and texts[0].startswith("You are")  # the static instruction first
     assert messages[-1]["content"] == "new"
+
+
+def test_what_a_transferred_chat_inherited_comes_after_the_templates_and_before_the_turns(monkeypatch):
+    messages, _ = _build(
+        monkeypatch,
+        {"ratio": "16:9"},
+        [],
+        chat=["template A"],
+        inherited=["Summary of the earlier conversation:\nthe old chat"],
+    )
+    roles = [m["role"] for m in messages]
+    contents = [m["content"] if isinstance(m["content"], str) else m["content"][0]["text"] for m in messages]
+    inherited_at = contents.index("Summary of the earlier conversation:\nthe old chat")
+    assert contents.index("template A") < inherited_at < len(messages) - 1  # after the templates, before the new turn
+    assert "parameters" in contents[inherited_at - 1] and roles[inherited_at] == "system"  # right after the params
 
 
 def test_an_edited_template_shows_only_its_current_text(monkeypatch):
@@ -519,11 +572,13 @@ from middlewares.lang.id.chat_assistants import ChatAssistantsMessage as IdMessa
 
 
 def test_a_failed_insert_raises_a_proper_error_in_all_three_endpoints():
+    from services.chat_continue import ContinueChatService
+
     source = inspect.getsource(ChatAssistantsController)
     assert source.count('message="chat_session_create_failed"') == 1  # the session row of create
-    assert (
-        source.count('message="chat_message_save_failed"') == 6
-    )  # create, continue and resend: the chat rows and the attachments, each
+    # create and resend keep their own code: the chat rows and the attachments, each; continue lives in its service
+    assert source.count('message="chat_message_save_failed"') == 4
+    assert inspect.getsource(ContinueChatService).count('message="chat_message_save_failed"') == 2
     assert "raise ServiceError()\n            user_chat_uid" not in source
 
 
@@ -652,21 +707,24 @@ def test_a_compaction_without_an_estimate_saves_zero(monkeypatch):
     assert row.estimated_full_history_cost == 0
 
 
-from datetime import datetime, timedelta
-from services.compacting import lease_held, next_attempt_delay
+from services.compacting import is_locked, next_attempt_at
 
 NOW = datetime(2026, 12, 12, 12, 0, 0)
 
 
-def test_a_fresh_lease_holds_the_chat_and_a_stale_or_missing_one_does_not():
-    assert lease_held(True, NOW - timedelta(seconds=30), NOW)
-    assert not lease_held(True, NOW - timedelta(hours=1), NOW)  # the worker died, the flag was left behind
-    assert not lease_held(True, None, NOW)  # flag set before leases existed
-    assert not lease_held(False, NOW, NOW)
+def test_a_chat_is_locked_only_with_the_retries_used_up_and_the_wait_still_running():
+    ahead, past = NOW + timedelta(hours=1), NOW - timedelta(seconds=1)
+    assert is_locked(3, ahead, NOW)
+    assert is_locked(5, ahead, NOW)  # old data with a count above 3
+    assert not is_locked(2, ahead, NOW)  # still has a retry
+    assert not is_locked(3, past, NOW)  # the wait is over: the next message retries
+    assert not is_locked(3, NOW, NOW)  # the wait ends the moment the retry is allowed
+    assert not is_locked(3, None, NOW)  # no wait recorded: never locked
+    assert not is_locked(0, None, NOW)
 
 
-def test_backoff_doubles_from_60s_and_stops_at_15_minutes():
-    assert [next_attempt_delay(n) for n in (1, 2, 3, 4, 5, 9)] == [60, 120, 240, 480, 900, 900]
+def test_the_next_attempt_is_the_start_plus_one_hour_per_failure_three_at_most():
+    assert [next_attempt_at(NOW, n) - NOW for n in (1, 2, 3, 4, 9)] == [timedelta(hours=h) for h in (1, 2, 3, 3, 3)]
 
 
 def test_a_redelivered_message_that_already_has_a_reply_is_skipped(monkeypatch):
@@ -708,5 +766,22 @@ def test_a_second_reply_for_a_message_is_recognised_as_a_duplicate():
 
 
 def test_datetimes_that_arrive_as_text_from_the_repositories_work_too():
-    assert lease_held(True, (NOW - timedelta(seconds=30)).isoformat(sep=" "), NOW)
-    assert not lease_held(True, (NOW - timedelta(hours=1)).isoformat(sep=" "), NOW)
+    assert is_locked(3, (NOW + timedelta(hours=1)).isoformat(sep=" "), NOW)
+    assert not is_locked(3, (NOW - timedelta(hours=1)).isoformat(sep=" "), NOW)
+
+
+def test_session_reports_the_flag_as_it_is_and_the_lock_from_the_count_and_the_wait():
+    from schemas.format.chat_assistants import ChatSession
+
+    base = {"uid": "u", "topic": "t", "created_at": local_time()}
+    ahead, past = local_time() + timedelta(hours=2), local_time() - timedelta(hours=2)
+    running = ChatSession.format({**base, "is_compacting": True})
+    locked = ChatSession.format({**base, "compact_fail_count": 3, "compact_next_attempt_at": ahead})
+    retrying = ChatSession.format({**base, "compact_fail_count": 3, "compact_next_attempt_at": past})
+    busy_and_locked = ChatSession.format(
+        {**base, "is_compacting": True, "compact_fail_count": 3, "compact_next_attempt_at": ahead}
+    )
+    assert running.is_compacting is True and running.is_locked is False
+    assert locked.is_locked is True and locked.action.can_transfer_knowledge is True  # not full, but locked
+    assert retrying.is_locked is False and retrying.action.can_transfer_knowledge is False
+    assert busy_and_locked.action.can_transfer_knowledge is False  # never while a run is going

@@ -9,7 +9,7 @@ flowchart TD
     B7 --> B8[Drop repeated texts, then send: system messages, params, summary, turns, new message]
     ED([Admin edits a template]) --> B5
     ED --> B7
-    T1([Transfer knowledge]) --> T2[Copy summary, params and the saved rows as before]
+    T1([Transfer knowledge]) --> T2[New session: params and ONE system row with the summary, no template copies]
     T2 --> B3
     RS([Resend]) --> B3
     B8 --> OK[Every chat, old or new, uses the latest text on its next message]

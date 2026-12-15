@@ -10,7 +10,7 @@ Create session, continue (with `generate_prompt`) and transfer knowledge copy th
 
 1. An existing chat kept sending the **old** text for ever.
 2. For `enhance_prompt` the guidelines were saved again on every "yes, write the prompt" message, so after an edit the chat held the old and the new text, both were sent, and they could contradict each other.
-3. A transferred session copied the old rows, so it carried the old text too.
+3. A transferred session copied the old rows, so it carried the old text too. (Transfer knowledge no longer copies them; see below.)
 4. Nothing linked a saved row to its template, so a stale row could not be found.
 
 ## Why not `updated_at`, a set or a hash
@@ -34,7 +34,7 @@ flowchart TD
     ED([Admin edits a template]) -. not seen by existing chats .-> A4
     A5 --> BAD1[chat_assistant template: the chat keeps the OLD text]
     A5 --> BAD2[enhance_prompt template: OLD copy and NEW copy both sent]
-    T1([Transfer knowledge]) --> T2[Copy the saved system rows]
+    T1([Transfer knowledge, before]) --> T2[Copy the saved system rows]
     T2 --> BAD3[The new session carries the old text for ever]
 
     classDef bad fill:#fdd,stroke:#c00
@@ -57,7 +57,7 @@ flowchart TD
     B7 --> B8[Drop repeated texts, then send: system messages, params, summary, turns, new message]
     ED([Admin edits a template]) --> B5
     ED --> B7
-    T1([Transfer knowledge]) --> T2[Copy summary, params and the saved rows as before]
+    T1([Transfer knowledge]) --> T2[New session: params and ONE system row with the summary, no template copies]
     T2 --> B3
     RS([Resend]) --> B3
     B8 --> OK[Every chat, old or new, uses the latest text on its next message]
@@ -68,7 +68,7 @@ flowchart TD
     class B4,B8 chg
 ```
 
-Only the worker changed. Create, continue, resend and transfer keep their code, their database writes and their errors; the saved system rows are still written, but they are a record of what the chat started with and are never read. The row filter in `build_chat_messages` is `role != system AND id > latest_row_id`, so the saved copies of old chats are ignored too.
+Only the worker changed for the templates. Create, continue and resend keep their database writes and their errors; the saved system rows are still written, but they are a record of what the chat started with and are never read. The row filter in `build_chat_messages` is `role != system AND id > latest_row_id`, so the saved copies of old chats are ignored too. The one exception is the summary row of a transferred chat: a system row that starts with `PREVIOUS_SUMMARY_PREFIX` is sent (after the templates and params, before the chat's own summary), because that is how the chat gets what it inherited.
 
 ## What the worker sends, in order
 
@@ -100,7 +100,7 @@ Repeated texts are sent once (`unique_messages`), so a template wired to both fe
 | Prompt mode, later turns of that chat | Guidelines stay | An earlier reply has `has_generation_prompt` |
 | The chat was asked "write the prompt?" and the user chats on without answering yes | Guidelines are sent from then on | `will_generate_prompt` is set; a few extra tokens, harmless |
 | Resend of a failed "yes" | Guidelines are restored; the generate instruction is not added (it never was) | Same `will_generate_prompt` check |
-| Transfer knowledge | The new session copies the summary and params; its first message reads the live templates | The worker ignores the copied rows |
+| Transfer knowledge | The new session gets the params and exactly one system row with the summary of the old chat (prefix + text); it does not copy the old system rows, and its first message reads the live templates | Only the summary row is sent; template copies are never needed |
 | Edit while a message is being answered | The running call keeps what it already read; the next message uses the new text | Read once per message |
 | Summary and compaction | Unaffected | Templates never enter the summary |
 

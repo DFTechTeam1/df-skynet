@@ -72,6 +72,21 @@ async def live_system_messages(db: AsyncSession, payload: dict[str, Any]) -> lis
     return unique_messages([Message.build("system", text).to_payload() for text in texts])
 
 
+async def transferred_summaries(db: AsyncSession, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a chat inherited from the chat it was transferred from: the system rows that start with the summary prefix
+    (transfer knowledge writes exactly one). The other system rows of a chat are only a record and are not sent."""
+    found = await db.execute(
+        select(DfEngineChatAssistants.content)  # type: ignore
+        .where(
+            DfEngineChatAssistants.session_id == payload["session_id"],
+            DfEngineChatAssistants.role == "system",
+            DfEngineChatAssistants.content.startswith(PREVIOUS_SUMMARY_PREFIX, autoescape=True),  # type: ignore
+        )
+        .order_by(DfEngineChatAssistants.id)  # type: ignore
+    )
+    return [Message.build("system", content).to_payload() for content in found.scalars()]
+
+
 async def build_chat_messages(db: AsyncSession, payload: dict[str, Any]) -> list[dict[str, Any]]:
     latest = await get_latest_compact(db, payload["session_id"])
     params = await ChatSessionRepository(db).get_chat_session(
@@ -107,4 +122,11 @@ async def build_chat_messages(db: AsyncSession, payload: dict[str, Any]) -> list
     turns = build_history(rows)
     summary = [Message.build("system", PREVIOUS_SUMMARY_PREFIX + latest["content"]).to_payload()] if latest else []
     params_message = [Message.build("system", build_params_prompt(params)).to_payload()] if params else []
-    return [*system, *params_message, *summary, *turns, *payload["chat_assistants"]]
+    return [
+        *system,
+        *params_message,
+        *await transferred_summaries(db, payload),
+        *summary,
+        *turns,
+        *payload["chat_assistants"],
+    ]

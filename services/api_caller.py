@@ -1,3 +1,5 @@
+import asyncio
+import httpx
 from sqlalchemy.orm import load_only
 import json
 import time
@@ -97,18 +99,47 @@ class APICaller:
         **kwargs: Any,
     ) -> Response:
         started_at = time.perf_counter()
-        response = await self.call(method, url, raise_for_status=False, **kwargs)
+        response: Optional[Response] = None
+        failure: Optional[BaseException] = None
         try:
-            response_body = response.json() if response.content else None
-        except ValueError:
-            response_body = None
+            response = await self.call(method, url, raise_for_status=False, **kwargs)
+        except BaseException as exc:
+            # No response: a timeout, a connection error, or the caller cancelled the call (e.g. the PRE time limit).
+            # The attempt is logged below like any other call, then the error goes on.
+            failure = exc
+        response_body = None
+        if response is not None:
+            try:
+                response_body = response.json() if response.content else None
+            except ValueError:
+                response_body = None
         duration_ms = int((time.perf_counter() - started_at) * 1000)
 
         request_headers = {**self.client.headers, **kwargs.get("headers", {})}
         if "Authorization" in request_headers:
             request_headers["Authorization"] = "Bearer ***"
 
-        if response.is_error:
+        status_code = response.status_code if response is not None else None
+        response_headers = dict(response.headers) if response is not None else None
+        if failure is not None:
+            error_message = (
+                "cancelled"
+                if isinstance(failure, asyncio.CancelledError)
+                else f"{failure.__class__.__name__}: {failure}"
+            )
+            status_code = (
+                499
+                if isinstance(failure, asyncio.CancelledError)
+                else 504
+                if isinstance(failure, httpx.TimeoutException)
+                else 502
+            )
+            response_headers = {}
+            response_body = {"error": {"message": error_message, "code": status_code, "synthetic": True}}
+            logging.error(
+                f"{type} call got no response method={method} url={url} duration_ms={duration_ms} {error_message}"
+            )
+        elif response is not None and response.is_error:
             error_message = json.dumps(response_body) if isinstance(response_body, (dict, list)) else response_body
             logging.error(
                 f"{type} call failed method={method} url={url} status={response.status_code} duration_ms={duration_ms}"
@@ -116,32 +147,42 @@ class APICaller:
         else:
             error_message = None
             logging.info(
-                f"{type} call succeeded method={method} url={url} status={response.status_code} duration_ms={duration_ms}"
+                f"{type} call succeeded method={method} url={url} status={response.status_code} duration_ms={duration_ms}"  # type: ignore[union-attr]
             )
 
-        async for db in get_db():
-            employee = await query(
-                db=db,
-                table=Employees,
-                options=(load_only(Employees.nickname),),
-                filters=(Employees.user_id == user_id,),
-                fetch_one=True,
-            )
-            db.add(
-                DfEngineExternalApiCalls(
-                    name=employee.nickname if employee else None,
-                    type=type,
-                    method=method,
-                    endpoint=str(response.request.url),
-                    request_headers=request_headers or None,
-                    request_payload=kwargs.get("json") or kwargs.get("data"),
-                    response_status_code=response.status_code,
-                    response_headers=dict(response.headers),
-                    response_body=response_body,
-                    error_message=error_message,
-                    duration_ms=duration_ms,
+        try:
+            async for db in get_db():
+                employee = await query(
+                    db=db,
+                    table=Employees,
+                    options=(load_only(Employees.nickname),),
+                    filters=(Employees.user_id == user_id,),
+                    fetch_one=True,
                 )
-            )
+                db.add(
+                    DfEngineExternalApiCalls(
+                        name=employee.nickname if employee else None,
+                        type=type,
+                        method=method,
+                        endpoint=str(response.request.url)
+                        if response is not None
+                        else str(self.client.build_request(method, url).url)[:255],
+                        request_headers=request_headers or None,
+                        request_payload=kwargs.get("json") or kwargs.get("data"),
+                        response_status_code=status_code,
+                        response_headers=response_headers,
+                        response_body=response_body,
+                        error_message=error_message,
+                        duration_ms=duration_ms,
+                    )
+                )
+        except BaseException:
+            if failure is None:
+                raise  # a normal call keeps failing loudly when its log cannot be saved, as before
+            logging.exception("could not log an unanswered external call")  # never hide the original error
+
+        if failure is not None:
+            raise failure
 
         if type == "openrouter" and OPENROUTER_MANAGEMENT_KEY:
             try:

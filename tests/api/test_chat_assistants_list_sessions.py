@@ -65,4 +65,6 @@ async def test_list_blocks_attachments_once_the_file_limit_is_reached(
 
     data = (await authed_client.call("GET", _url(chat_ctx, f"?topic={session.topic}"))).json()["data"]
     action = data["paginated"][0]["action"]
-    assert action["can_send_attachment"] is False and action["can_transfer_knowledge"] is True
+    assert (
+        action["can_send_attachment"] is False and action["can_transfer_knowledge"] is False
+    )  # full files only block uploads

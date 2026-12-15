@@ -10,7 +10,7 @@ from middlewares.lang import resolve_message
 from services.mysql import make_session
 from services.mysql.model import DfEngineApiKeys, DfEngineChatAssistants
 from services.pusher import send_chat_assistant, send_chat_insertion
-from static.variables.chat_assistant import COMPACT_POST
+from static.variables.chat_assistant import COMPACT_POST, COMPACT_TRANSFER
 
 FAILED_STATUS_CODE = 502
 
@@ -21,8 +21,8 @@ def is_duplicate_reply(exc: Exception) -> bool:
 
 
 async def mark_chat_failed(payload: dict[str, Any], exc: Exception) -> None:
-    # A POST compaction has no user message waiting: the reply is already saved
-    if payload.get("compact_type") == COMPACT_POST or "chat_id" not in payload:
+    # A POST or transfer compaction has no user message waiting
+    if payload.get("compact_type") in (COMPACT_POST, COMPACT_TRANSFER) or "chat_id" not in payload:
         return
     logging.error("chat message gave up chat_id=%s: %s", payload["chat_id"], exc)
     async with make_session(DB_ASYNC_URL)() as db:

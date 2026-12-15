@@ -6,13 +6,13 @@ What keeps the chat usable when a compaction fails, a worker dies, the container
 
 | Before | Now |
 |---|---|
-| `is_compacting` was a bare flag. If the worker died mid-compaction (OOM, deploy, kill) the flag stayed set and every send and transfer answered 422 for ever. | The flag is a **lease** (`compacting_started_at`). It holds the chat for at most 10 minutes; after that the next run takes over and sends work again. |
-| A failing compaction (provider down, bad key) was tried again on every message, and PRE made the user wait for it each time. | Backoff after a failure (60s, 120s, 240s ... 15 min) and a 20 second limit on PRE. |
+| `is_compacting` was a bare flag. If the worker died mid-compaction (OOM, deploy, kill) the flag stayed set and every send and transfer answered 422 for ever. | The flag alone blocks sending, and the **compact reaper** (Celery beat, every 30 seconds) frees a flag whose worker is not alive: the running compaction keeps a Redis heartbeat key, and a flagged chat without it is freed (`SELECT ... FOR UPDATE`). A hard kill unlocks the chat in about a minute. |
+| A failing compaction (provider down, bad key) was tried again on every message, and PRE made the user wait for it each time. | A wait after each failure: 1 hour, then 2, then 3 (counted from the start of the failed run). The 3rd failure in a row **locks** the chat for that wait (only transfer knowledge or a new session) and sends one Slack alert. A 20 second limit on PRE; hitting it counts as a failure. |
 | A message redelivered after a restart was sent to the model again and paid twice. | `reply_to_id` (UNIQUE) and `answer_started_at` stop a second call for a message that was answered or already started. |
 | A message lost in the queue left a bubble waiting for ever. | The chat reaper fails it after 10 minutes and tells the FE. |
 | `make dev` or a redeploy killed workers after 10 seconds, in the middle of a paid call. | SIGTERM drains the in-flight messages (up to 150 seconds, `stop_grace_period`). |
 | The queue being down after the row was saved left a row with status 200 that never got a reply, and the client got a 503. | The saved row is failed (502) at once and the FE shows the resend action. |
-| Two quick sends could both pass the message limit and run at the same time. | Continue refuses a send while the last message of the chat still has no reply. |
+| Two quick sends could both pass the message limit and run at the same time. | Continue is rate limited to 10 messages per 60 seconds per user and IP. |
 | Message text and `params` had no size limit, and a blank message was accepted. | Text is capped at 20,000 characters, `params` at 4,000 characters as JSON, and a blank message is refused. |
 
 ## Why the two migrations exist
@@ -21,7 +21,7 @@ Both are additive, one per table, and are already applied on the development dat
 
 | Migration | Table | Columns | Why |
 |---|---|---|---|
-| `3a1b2c3d4e89` | `df_engine_chat_sessions` | `compacting_started_at`, `compact_fail_count`, `compact_next_attempt_at` | The **dangling compaction flag**: without a start time nobody can tell a running compaction from one whose worker died. These columns make the flag a lease and store the failure streak for the backoff. |
+| `3a1b2c3d4e89` | `df_engine_chat_sessions` | `compacting_started_at`, `compact_fail_count`, `compact_next_attempt_at` | The start time of the running (or last failed) compaction, the failure streak and the wait before the next attempt. The reaper uses the start time to leave young runs alone, and a failed chat always keeps both the start time and the next attempt. |
 | `3a1b2c3d4e90` | `df_engine_chat_assistants` | `reply_to_id` (FK to itself, UNIQUE), `answer_started_at`, index (`role`, `sent_at`) | A reply had no link to the message it answered, so a redelivered message could not be recognised. The UNIQUE link also settles the race between a late real reply and the reaper. The index serves the reaper's look-up of old user rows. |
 
 Rollback SQL (printed with `alembic downgrade 3a1b2c3d4e90:3a1b2c3d4e88 --sql`, never run without confirmation because it drops columns):
@@ -41,9 +41,12 @@ ALTER TABLE df_engine_chat_sessions DROP COLUMN compacting_started_at;
 
 | Term | Meaning |
 |---|---|
-| **Lease** | `is_compacting` plus `compacting_started_at`. It holds the chat only while fresh (`COMPACT_LEASE_SECONDS` = 600). A flag with no start time counts as stale. |
-| **Backoff** | `compact_fail_count` and `compact_next_attempt_at`. After the n-th failure in a row the chat is not compacted for `min(30s x 2^n, 900s)`. A success resets both. Backoff only stops compaction runs; it never blocks sending. |
-| **Claim (compaction)** | One conditional `UPDATE` on the session; rowcount 1 means this run owns the chat. No row lock is held during the model call. |
+| **Compacting flag** | `is_compacting`. The only thing that blocks sending while a run goes. There is no lease or timer: a dead worker's flag is freed by the reaper. |
+| **Heartbeat** | The Redis key `chat:compacting:{session_id}` (30 second lifetime, refreshed every 10 seconds) that a running compaction keeps alive. |
+| **Compact reaper** | Celery beat task `df_engine.compact_reaper`, every 30 seconds. Frees `is_compacting` for a chat that is flagged, older than 30 seconds and has no heartbeat key. It does not count as a failed compaction. If Redis cannot be reached it frees nothing. |
+| **Wait** | `compact_fail_count` and `compact_next_attempt_at`. After a failed run the chat is not compacted before `compacting_started_at` + N hours, N = the streak (1, 2, 3). Any successful chunk resets both. The wait only stops compaction runs; it never blocks sending, except while the chat is locked. |
+| **Locked** | The streak is 3 and the wait after the last failure is still running. Continue and resend answer 422 `chat_assistant_compaction_locked`; transfer knowledge is offered. When the wait is over the chat takes messages again and the next one retries. |
+| **Claim (compaction)** | One conditional `UPDATE` on the session (not compacting, wait over); rowcount 1 means this run owns the chat. No row lock is held during the model call. A transfer claim ignores the wait. |
 | **Reply link** | `reply_to_id` on the assistant row, the id of the user row it answers. UNIQUE, so a message has at most one reply. NULL on user rows, system rows and old replies. |
 | **Answer claim** | `answer_started_at` on the user row, set right before the model call by `UPDATE ... WHERE answer_started_at IS NULL`. Rowcount 1 = first run. Rowcount 0 = an earlier run started it. |
 | **Reaper** | Celery beat task `df_engine.chat_reaper`, every 5 minutes. Fails user messages (status 200, no linked reply) that are 10 minutes to 24 hours old, 200 per run. Messages older than the first linked reply in the table are skipped: they were answered before the link existed. |
@@ -85,19 +88,19 @@ Green nodes are new, amber nodes changed, red nodes are failure paths. The same 
 
 ```mermaid
 flowchart TD
-    A([User sends or resends a message]) --> G0{"Chat compacting? fresh lease only"}
+    A([User sends or resends a message]) --> G0{"Chat compacting? (is_compacting)"}
     G0 -- yes --> E422[422 compacting in progress, nothing saved]
-    G0 -- no --> G1{"Continue only: last message of the chat still waiting for its reply?"}
-    G1 -- yes --> E422b[422 message in progress, nothing saved]
+    G0 -- no --> G1{"Locked? 3 failed compactions and the wait is still running"}
+    G1 -- yes --> E422b[422 compaction locked, nothing saved]
     G1 -- no --> SAVE[Save the user row and commit]
     SAVE --> PUB{Queue publish ok?}
     PUB -- no --> FQ[Mark the row 502, push chat-insertion, answer 503: the user can resend]
-    PUB -- yes --> D{"Claim the chat: free or lease expired, and not backing off?"}
+    PUB -- yes --> D{"Claim the chat: not compacting and the wait is over?"}
 
-    D -- no, busy or backing off --> H
-    D -- yes --> E[PRE under a 20s limit]
+    D -- no, busy or waiting --> H
+    D -- yes --> E[PRE under a 20s limit, heartbeat while it runs]
     E -- ok --> F[Save summary, fail count = 0, next attempt = none]
-    E -- fail or timeout --> FB["fail count + 1, next attempt = now + min(30s x 2^n, 15 min)"]
+    E -- fail or timeout --> FB["fail count + 1 (max 3), next attempt = start + N hours; the 3rd locks the chat and alerts Slack"]
     E -- nothing to compact --> I
     F --> I[Release the chat]
     FB --> I
@@ -121,35 +124,40 @@ flowchart TD
     L --> PUSH[Push chat-insertion and chat-response]
     MF --> PUSH
     DL --> PUSH
-    L --> N[Publish POST compact: no time limit, same backoff]
+    L --> N[Publish POST compact: no time limit, same wait]
     N --> D
 
     SIG["SIGTERM: stop taking messages, finish in-flight ones, up to 150s"] -.-> J
     REAP["Chat reaper every 5 min: user row 10 min to 24 h old, status 200, no linked reply"] --> MF2[Insert 502 reply with reply_to_id, then push]
     MF2 -- duplicate, a real reply won --> ACK
+    CREAP["Compact reaper every 30s: flagged, older than 30s, no heartbeat key"] --> CFREE[Free is_compacting, no failure counted]
 
-    T([Transfer knowledge]) --> U{Compaction holding the chat? fresh lease only}
-    U -- yes --> U1[422 compacting in progress]
-    U -- no --> U2[Continue with the other guards]
+    T([Transfer knowledge]) --> U{"Full or locked, and not compacting?"}
+    U -- no --> U1[422 not ready or compacting in progress]
+    U -- yes --> U2[Check project, key and cost like continue]
+    U2 --> U3[Publish XFER, answer with no data]
+    U3 --> U4["Worker: claim, summarise all of the chat, then create the new session"]
+    U4 -- ok --> U5[Push new-session with the new uid]
+    U4 -- fail --> U6[Push new-session with an error, create nothing]
 
     classDef new fill:#dfd,stroke:#080
     classDef chg fill:#ffe9b3,stroke:#b80
     classDef bad fill:#fdd,stroke:#c00
-    class G1,PUB,FB,E,R,CL,MF,RS,LOST,SIG,REAP,MF2,ACK,TPL new
+    class G1,PUB,FB,E,R,CL,MF,RS,LOST,SIG,REAP,MF2,ACK,TPL,CREAP,CFREE,U2,U3,U4,U5,U6 new
     class G0,D,F,L,U,I chg
-    class E422,E422b,FQ,U1,DL bad
+    class E422,E422b,FQ,U1,DL,U6 bad
 ```
 
 ## Previous vs latest, step by step
 
 | Step | Before | Now |
 |---|---|---|
-| Send while compacting | 422, for ever if the worker died | 422 while the lease is fresh; allowed once the compaction ended or its lease ran out |
-| Send while the chat waits out a failed compaction | n/a | Allowed: the answer uses the latest summary plus every later row |
-| Send while the last message has no reply (continue) | Accepted | 422 `chat_assistant_message_in_progress` |
-| Compaction claim | `SELECT ... FOR UPDATE`, then set the flag | One conditional `UPDATE`, lease and backoff in the same statement |
-| Compaction fails | Logged, tried again by the next run | Backoff, and the failure streak is stored |
-| PRE | No time limit | 20 seconds, then the answer goes ahead |
+| Send while compacting | 422, for ever if the worker died | 422 while `is_compacting`; a dead worker's flag is freed by the compact reaper within about a minute |
+| Send while the chat waits out a failed compaction | n/a | Allowed: the answer uses the latest summary plus every later row. Refused (422 `chat_assistant_compaction_locked`) only while the chat is locked: 3 failures in a row and the wait after the last still running |
+| Send while the last message has no reply (continue) | Accepted | Accepted; spam is capped by the rate limit (429 `chat_message_rate_limit_exceeded` beyond 10 per 60 seconds) |
+| Compaction claim | `SELECT ... FOR UPDATE`, then set the flag | One conditional `UPDATE` (not compacting, wait over), with a heartbeat while the run goes |
+| Compaction fails | Logged, tried again by the next run | The failure streak and a wait of 1h, 2h, 3h are stored; the 3rd failure locks the chat and alerts Slack; any successful chunk resets the streak |
+| PRE | No time limit | 20 seconds, then the answer goes ahead; running past it counts as a failure |
 | Queue down after the save | Row stays 200, bubble hangs, client sees 503 | Row marked 502, push sent, client sees 503, the FE offers resend |
 | Redelivered chat message | Sent to the model again | Skipped if replied, failed if started but unanswered, sent if never started |
 | Duplicate replies | Nothing prevented them | UNIQUE `reply_to_id` |
@@ -169,32 +177,38 @@ Illustrative numbers: a chat model that fits 10,000 input tokens.
 | S1 | Short chat, nothing to compact | Guardrail, claim, live templates, model call, reply linked | A normal reply |
 | S2 | The history reaches the compaction budget | PRE compacts (a few seconds), then the answer | A few seconds slower, then a reply |
 | S3 | A POST compaction is running and the user sends | 422 `compacting in progress`; nothing is saved or charged | The loading bar, then the send works after the `success` or `failed` event |
-| S4 | The compaction model is down | Message 1: PRE hits its 20 seconds, 60 second backoff. Messages in that minute: PRE skipped at once, sending is allowed. After it: one more try; a success resets everything | One message about 20 seconds slower |
-| S5 | The compact worker is killed mid-run | The flag stays set; sends get 422 until the lease runs out (10 minutes), then the next run takes the chat over | A short wait, never a permanent lock |
+| S4 | The compaction model is down | Message 1: PRE hits its 20 seconds, failure 1, a 1 hour wait. Messages in that hour: PRE and POST skipped at once, sending is allowed. After it: one more try (failure 2, 2 hours, and so on); a success resets everything | One message about 20 seconds slower |
+| S5 | The compact worker is killed mid-run | The flag stays set and sends get 422 until the compact reaper sees that the heartbeat key is gone (at most about a minute) and frees it. It is not counted as a failed compaction | A short wait, never a permanent lock |
 | S6 | Backing off while the history is already above what the model fits | Sending is allowed; the model may refuse the oversized input | A failed bubble and a resend button; the next compaction attempt shrinks the history |
 | S7 | `make dev` during an answer | SIGTERM, the in-flight call finishes (up to 150 seconds) | The reply arrives, no double charge |
 | S8 | Hard kill (OOM, power loss) during the model call | The response is lost and paid once. The redelivery gets rowcount 0, so there is no second call, and the message is failed | A failed bubble and a resend button |
 | S9 | Hard kill before the model call | `answer_started_at` is still empty, the redelivery answers normally | A late, correct reply |
 | S10 | The message vanished (queue purged, volume removed) | After 10 minutes the reaper saves a failed reply and pushes | A failed bubble and a resend button |
 | S11 | A real reply arrives just after the reaper's failed one | The second insert hits the UNIQUE index and is dropped | One failed bubble, no duplicate |
-| S12 | Transfer knowledge during a compaction | 422 while the lease is fresh | Wait, or it works once the lease ran out |
+| S12 | Transfer knowledge during a compaction | 422 `compacting in progress` | Wait for the compaction to end |
 | S13 | A prompt-injection or NSFW prompt | The guardrail refuses, the refusal is saved with the link, no model call, no claim | The refusal text |
 | S14 | The chat model errors 3 times | Retries after 1s, 2s, 4s, then the `.failed` queue and a failed reply | A failed bubble and a resend button |
 | S15 | Resend of a failed message | A new user row: new id, new claim, new link. The old failed pair stays in the history | A new attempt |
-| S16 | Two browser tabs send at once | One compaction runs, the other skips; each message has its own claim and link | Both answered, or the second gets S18 |
+| S16 | Two browser tabs send at once | One compaction runs, the other skips; each message has its own claim and link | Both answered |
 | S17 | The queue is down when the user sends | The row is saved, then marked 502 and pushed; the endpoint answers 503 | An error, then a failed bubble with a resend button |
-| S18 | The user sends while the previous message has no reply (continue) | 422 `chat_assistant_message_in_progress`; nothing saved. The reaper fails a really lost message after 10 minutes | "Please wait for the reply" |
+| S18 | The user sends more than 10 messages in 60 seconds (continue) | 429 `chat_message_rate_limit_exceeded`; nothing saved | "You're sending messages too fast" |
 | S19 | A blank message, text over 20,000 characters, or `params` over 4,000 characters | 422 from the request validation; nothing saved | A validation error |
 | S20 | A blank or whitespace-only topic on rename | 422; a topic with newlines is stored on one line | A validation error, or the cleaned topic |
 | S21 | A template is edited while chats exist | The next message of every chat uses the new text | See CHAT_PROMPT_TEMPLATES.md |
+| S22 | Compaction fails 3 times in a row | The 3rd failure locks the chat for 3 hours and sends one Slack alert. Continue and resend answer 422 `chat_assistant_compaction_locked`; `is_locked` is true and `can_transfer_knowledge` is true | A message to use transfer knowledge or start a new chat |
+| S23 | The wait after the 3rd failure is over | The chat takes messages again; the next message retries the compaction. A success resets everything, a failure locks it again for 3 hours | The chat works again, or is locked again |
+| S24 | Transfer knowledge on a full or locked chat | The endpoint answers with no data and queues a job; the worker summarises the whole chat (chunks if large) and creates the new session with one system row | The loading bar, then the new session opens (`new-session` event) |
+| S25 | A transfer cannot finish (a chunk fails, the model is down) | Nothing is created and the chat is released as it was; the failure streak is not touched. `new-session` with an `error` goes to the user's channel | An error message; try again or start a new chat |
+| S26 | The user double-clicks transfer | Two jobs are queued; the first claims the chat, the second finds it busy and pushes the error `compacting in progress` | The new session opens, plus one error from the second click (the FE should disable the button) |
 
 ## Behaviour that is intended (not a gap)
 
 | Rule | Why |
 |---|---|
 | An attachment is found by uid only, so a user can use a file that belongs to another user or project. | Sharing files between users is a feature. |
-| Resend can be repeated; every call sends a new copy of the failed message. | That is what resend is for. The one-message-at-a-time rule (S18) is not applied to resend. |
-| Transfer knowledge can be repeated; each call creates another new session with the same summary. | It makes no model call, so it costs nothing. Blocking it would need a link column and a migration. |
+| Resend can be repeated; every call sends a new copy of the failed message. | That is what resend is for. The continue rate limit (S18) is not applied to resend. |
+| Transfer knowledge can be repeated; each call creates another new session and may run summary calls. | The old chat is left as it is. Blocking repeats would need a link column and a migration. |
+| A transfer that fails does not count as a failed compaction. | The user already has an error message; counting it would lock a chat that is merely full. |
 | Archive is a toggle: a second call un-archives. | Intended. |
 | `root` can read the session detail of any user; the single-message endpoint is creator-only. | Intended. |
 | No project-membership check on the chat endpoints; the API key falls back to the boss's and then the lead's key. | A user is attached to a project through its tasks or song lists, while the chat sits at project level, so membership cannot be decided there. |
@@ -202,7 +216,9 @@ Illustrative numbers: a chat model that fits 10,000 input tokens.
 ## What this cannot fix
 
 - **A paid response that is lost stays lost** (S8, S11). A model-call timeout is also retried and may be charged twice, because the provider may have processed the first call.
-- **Two sends at the same instant** can still both pass the one-message-at-a-time check, because both read the chat before either saves. It closes the usual case (a second send after the first was saved), not a true race.
+- **A compaction that needs more than 20 seconds** times out in PRE every time, counts as a failure, and can only be finished by transfer knowledge, which has no time limit.
+- **A worker that dies after committing a transfer's new session** but before acknowledging the job gets the job again and creates a second session.
+- **Slack is sent only on the 2 to 3 transition**, so later locked periods of the same chat are silent.
 - **Spend across chats** is checked before each send but cost is only recorded after the reply, so several chats of one project sending together can pass the limit by a little. The throttle bounds it; a spend reservation would be a separate design.
 - **`params` content is not checked by the guardrail**, only its size. It goes to the model as a system message. Checking it needs the list of keys the FE really sends.
 - **The reaper writes its failed text in English**: the user's language is not stored with the message.
@@ -210,11 +226,11 @@ Illustrative numbers: a chat model that fits 10,000 input tokens.
 
 ## Settings
 
-All in `static/variables/chat_assistant.py`: `COMPACT_LEASE_SECONDS`, `COMPACT_BACKOFF_BASE_SECONDS`, `COMPACT_BACKOFF_MAX_SECONDS`, `COMPACT_PRE_TIMEOUT_SECONDS`, `CHAT_REAPER_MIN_AGE_MINUTES`, `CHAT_REAPER_MAX_AGE_HOURS`, `CHAT_REAPER_BATCH`, `CHAT_CONTENT_MAX_CHARS`, `CHAT_PARAMS_MAX_CHARS`. The 150 second grace period is `stop_grace_period` on `engine-worker-chat` and `engine-worker-compact` in `erp_infra/compose.yaml`.
+All in `static/variables/chat_assistant.py`: `COMPACT_MAX_FAILS`, `COMPACT_RETRY_HOURS_PER_FAIL`, `COMPACT_HEARTBEAT_KEY`, `COMPACT_HEARTBEAT_TTL_SECONDS`, `COMPACT_HEARTBEAT_INTERVAL_SECONDS`, `COMPACT_REAPER_GRACE_SECONDS`, `COMPACT_PRE_TIMEOUT_SECONDS`, `CHAT_REAPER_MIN_AGE_MINUTES`, `CHAT_REAPER_MAX_AGE_HOURS`, `CHAT_REAPER_BATCH`, `CHAT_CONTENT_MAX_CHARS`, `CHAT_PARAMS_MAX_CHARS`. The 150 second grace period is `stop_grace_period` on `engine-worker-chat` and `engine-worker-compact` in `erp_infra/compose.yaml`.
 
 ## Code
 
-[compacting.py](../../services/compacting.py) (lease, backoff), [compact_bubble.py](../../services/rmq/handlers/compact_bubble.py) (claim, release), [compact_queue.py](../../services/rmq/handlers/compact_queue.py) (PRE limit), [chat_assistant.py](../../services/rmq/handlers/chat_assistant.py) (reply pre-check, answer claim), [chat_failed.py](../../services/rmq/handlers/chat_failed.py), [chat_context.py](../../services/rmq/handlers/chat_context.py) (live templates), [consumer.py](../../services/rmq/consumer.py) (SIGTERM drain), [chat_reaper.py](../../services/tasks/chat_reaper.py), [queries.py](../../services/tasks/queries.py) (`find_unanswered_chats`), [chat_assistants.py](../../apps/controller/chat_assistants.py) (endpoint rules), [chat_assistants.py](../../schemas/payload/chat_assistants.py) (size caps, topic).
+[compacting.py](../../services/compacting.py) (lock, wait), [compact_bubble.py](../../services/rmq/handlers/compact_bubble.py) (claim, release, heartbeat), [compact_queue.py](../../services/rmq/handlers/compact_queue.py) (PRE limit, Slack alert), [compact_reaper.py](../../services/tasks/compact_reaper.py) (frees dead flags), [transfer_knowledge.py](../../services/rmq/handlers/transfer_knowledge.py) (transfer worker), [slack_message.py](../../services/slack_message.py), [chat_assistant.py](../../services/rmq/handlers/chat_assistant.py) (reply pre-check, answer claim), [chat_failed.py](../../services/rmq/handlers/chat_failed.py), [chat_context.py](../../services/rmq/handlers/chat_context.py) (live templates), [consumer.py](../../services/rmq/consumer.py) (SIGTERM drain), [chat_reaper.py](../../services/tasks/chat_reaper.py), [queries.py](../../services/tasks/queries.py) (`find_unanswered_chats`), [chat_assistants.py](../../apps/controller/chat_assistants.py) (endpoint rules), [chat_continue.py](../../services/chat_continue.py), [chat_transfer.py](../../services/chat_transfer.py), [chat_project_access.py](../../services/chat_project_access.py), [chat_assistants.py](../../schemas/payload/chat_assistants.py) (size caps, topic).
 
 ## Database changes
 

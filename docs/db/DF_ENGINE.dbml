@@ -490,9 +490,9 @@ Table df_engine_chat_sessions {
     menu_id bigint [not null]
     project_id bigint [not null]
     created_by bigint [not null]
-    compacting_started_at timestamp [default: null, note: "When the running compaction took the chat. is_compacting only counts while this is fresh (lease, 10 min); a dead worker's flag runs out"]
-    compact_fail_count smallint [not null, default: 0, note: "Failed compactions in a row. Back to 0 on success"]
-    compact_next_attempt_at timestamp [default: null, note: "No compaction before this moment (backoff: min(30s x 2^n, 15 min)). NULL = none"]
+    compacting_started_at timestamp [default: null, note: "Start of the running compaction, or of the last failed one (kept while compact_fail_count > 0, cleared when the count is 0). No lease: is_compacting alone blocks sending and the compact reaper frees a dead worker's flag"]
+    compact_fail_count smallint [not null, default: 0, note: "Failed compactions in a row, 3 at most. Any successful chunk sets it back to 0. 3 plus a future compact_next_attempt_at = the chat is locked"]
+    compact_next_attempt_at timestamp [default: null, note: "No compaction before this moment: compacting_started_at + compact_fail_count hours. Always filled when compact_fail_count > 0. NULL = no wait"]
 }
 
 Table df_engine_attachments {
