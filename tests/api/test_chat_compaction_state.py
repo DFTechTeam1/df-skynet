@@ -187,3 +187,44 @@ def test_the_reaper_task_frees_nothing_when_redis_cannot_be_checked(monkeypatch)
     monkeypatch.setattr(compact_reaper, "free_dead_flags", down)
     monkeypatch.setattr(compact_reaper, "sync_client", lambda: FakeRedis())
     assert compact_reaper.compact_reaper() == {"freed": 0, "skipped": True}
+
+
+# ---- dead --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_last_retry_failing_kills_the_chat_for_good(db_session, new_chat):
+    """3 failures lock it, a 4th failed run (the last retry) marks it dead; the count stays 3."""
+    started = local_time().replace(microsecond=0)
+    for failures, dead in ((1, False), (2, False), (3, False), (3, True)):
+        await _set(db_session, new_chat, is_compacting=True, compacting_started_at=started)
+        await compact_bubble.release_compacting(db_session, new_chat.id, False, started)
+        row = await _row(db_session, new_chat)
+        assert (row.compact_fail_count, row.is_dead) == (failures, dead)
+        assert row.compacting_started_at == started and row.compact_next_attempt_at == started + timedelta(
+            hours=min(failures, 3)
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_successful_last_retry_keeps_the_chat_alive(db_session, new_chat):
+    await _set(db_session, new_chat, is_compacting=True, compacting_started_at=local_time(), compact_fail_count=0)
+    await compact_bubble.release_compacting(db_session, new_chat.id, True, None)
+    assert (await _row(db_session, new_chat)).is_dead is False
+
+
+@pytest.mark.asyncio
+async def test_nothing_clears_is_dead_and_a_dead_chat_is_only_claimed_by_a_transfer(db_session, new_chat):
+    await _set(
+        db_session,
+        new_chat,
+        is_dead=True,
+        compact_fail_count=3,
+        compacting_started_at=local_time(),
+        compact_next_attempt_at=local_time() - timedelta(hours=1),
+    )  # even with the wait over
+    assert await compact_bubble.claim_compacting(db_session, new_chat.id) is None  # PRE and POST never retry it
+    assert await compact_bubble.claim_compacting(db_session, new_chat.id, transfer=True) is not None
+    await _set(db_session, new_chat, compact_fail_count=0, compact_next_attempt_at=None)  # a transfer reset the streak
+    await compact_bubble.release_compacting(db_session, new_chat.id, None, None)
+    assert (await _row(db_session, new_chat)).is_dead is True

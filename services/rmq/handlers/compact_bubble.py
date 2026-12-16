@@ -109,15 +109,17 @@ async def claim_compacting(db: AsyncSession, session_id: int, transfer: bool = F
     row, the other must skip. No row lock is held during the long model call. Returns the start time written (the run
     keeps it in memory, see `release_compacting`), or None when the chat was not free.
 
-    A chat is free when no run holds it and it is not waiting out a failed compaction (`compact_next_attempt_at` is
-    empty or past, which is also what lets a retry happen once the wait is over). A transfer ignores that wait: the
-    endpoint has already checked that the chat may be transferred."""
+    A chat is free when no run holds it, it is not dead, and it is not waiting out a failed compaction
+    (`compact_next_attempt_at` is empty or past, which is also what lets a retry happen once the wait is over). A
+    transfer ignores the wait and a dead chat's flag: the endpoint has already checked that the chat may be
+    transferred, and transfer knowledge is all a dead chat has left."""
     now = local_time()
     conditions = [
         DfEngineChatSessions.id == session_id,  # type: ignore
         DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
     ]
     if not transfer:
+        conditions.append(DfEngineChatSessions.is_dead.is_(False))  # type: ignore
         conditions.append(
             or_(
                 DfEngineChatSessions.compact_next_attempt_at.is_(None),  # type: ignore
@@ -136,9 +138,10 @@ async def release_compacting(
 ) -> bool:
     """Gives the chat back; returns True when this failure used up the last retry (the count went from 2 to 3).
 
-    `ok` False: the run failed (an error, a failed chunk or the PRE time limit). The count goes up by one (3 at most)
-    and the next attempt is `started_at` plus that many hours; `compacting_started_at` is kept, so a chat with
-    failures always has both columns filled. Anything else (a success, or nothing to compact): the flag is released and
+    `ok` False: the run failed (a provider error, a failed chunk, or a model call that hit the caller's timeout). The
+    count goes up by one (3 at most) and the next attempt is `started_at` plus that many hours; `compacting_started_at`
+    is kept, so a chat with failures always has both columns filled. A failure of a chat that already had 3 failures in
+    a row was its last retry: the chat is marked `is_dead` (for good, nothing clears it) and the count stays 3. Anything else (a success, or nothing to compact): the flag is released and
     the start time is cleared only when there are no failures. A successful chunk has already reset the count, in the
     same commit as its summary (`compact_rows`). `started_at` is the value `claim_compacting` returned."""
     if ok is not False:
@@ -163,6 +166,7 @@ async def release_compacting(
     fail_count = min(old_count + 1, COMPACT_MAX_FAILS)
     started_at = started_at or local_time()
     retry_at = next_attempt_at(started_at, fail_count)
+    is_dead = old_count >= COMPACT_MAX_FAILS
     await db.execute(
         update(DfEngineChatSessions)
         .where(DfEngineChatSessions.id == session_id)  # type: ignore
@@ -171,11 +175,16 @@ async def release_compacting(
             compacting_started_at=started_at,
             compact_fail_count=fail_count,
             compact_next_attempt_at=retry_at,
+            **({"is_dead": True} if is_dead else {}),
         )
     )
     await db.commit()
     logging.warning(
-        "compacting failed session_id=%s failures_in_a_row=%s next_try_at=%s", session_id, fail_count, retry_at
+        "compacting failed session_id=%s failures_in_a_row=%s next_try_at=%s is_dead=%s",
+        session_id,
+        fail_count,
+        retry_at,
+        is_dead,
     )
     return old_count == COMPACT_MAX_FAILS - 1
 

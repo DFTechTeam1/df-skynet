@@ -490,6 +490,7 @@ Table df_engine_chat_sessions {
     menu_id bigint [not null]
     project_id bigint [not null]
     created_by bigint [not null]
+    is_dead boolean [not null, default: false, note: "The last compaction retry failed (the chat already had 3 failures in a row): the chat can no longer be continued, only transfer knowledge or a new session. Set once, never cleared"]
     compacting_started_at timestamp [default: null, note: "Start of the running compaction, or of the last failed one (kept while compact_fail_count > 0, cleared when the count is 0). No lease: is_compacting alone blocks sending and the compact reaper frees a dead worker's flag"]
     compact_fail_count smallint [not null, default: 0, note: "Failed compactions in a row, 3 at most. Any successful chunk sets it back to 0. 3 plus a future compact_next_attempt_at = the chat is locked"]
     compact_next_attempt_at timestamp [default: null, note: "No compaction before this moment: compacting_started_at + compact_fail_count hours. Always filled when compact_fail_count > 0. NULL = no wait"]

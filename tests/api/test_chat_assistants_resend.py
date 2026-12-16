@@ -98,3 +98,28 @@ async def test_resend_is_refused_only_while_the_failed_compactions_lock_the_chat
     if status_code == 422:
         assert resp.json()["message"] == resolve_message("chat_assistant_compaction_locked", "en")
         assert chat_calls.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours", [2, -1])
+async def test_resend_on_a_dead_chat_is_422_whatever_its_wait(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, hours
+):
+    from datetime import timedelta
+    from middlewares.lang import resolve_message
+    from utils import local_time
+
+    await chat_settings()
+    session, rows = _failed_chat(chat_ctx, user_id)
+    resp = await _resend_while(
+        db_session,
+        session,
+        rows,
+        authed_client,
+        is_dead=True,
+        compact_fail_count=3,
+        compacting_started_at=local_time(),
+        compact_next_attempt_at=local_time() + timedelta(hours=hours),
+    )
+    assert resp.status_code == 422 and chat_calls.events == []
+    assert resp.json()["message"] == resolve_message("chat_assistant_dead", "en")

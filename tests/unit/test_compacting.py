@@ -65,9 +65,15 @@ def test_transfer_guard_blocks(args, message):
     assert exc.value.message == message
 
 
-@pytest.mark.parametrize("total, locked", [(20, False), (5, True), (20, True)])
-def test_transfer_guard_allows_a_full_or_locked_idle_chat(total, locked):
-    check_transfer_allowed(total, 20, locked, False)
+@pytest.mark.parametrize("total, is_dead", [(20, False), (5, True), (20, True)])
+def test_transfer_guard_allows_a_full_or_dead_idle_chat(total, is_dead):
+    check_transfer_allowed(total, 20, is_dead, False)
+
+
+def test_transfer_guard_refuses_a_chat_that_is_neither_full_nor_dead_even_if_it_is_only_locked():
+    with pytest.raises(DataValidationError) as exc:
+        check_transfer_allowed(5, 20, False, False)  # locked by failed compactions but not dead: it waits for its retry
+    assert exc.value.message == "chat_assistant_transfer_not_ready"
 
 
 import asyncio
@@ -138,6 +144,7 @@ def test_claim_is_one_conditional_update_and_returns_the_start_time_it_wrote():
     assert sql.startswith("UPDATE") and "FOR UPDATE" not in sql  # no row lock during the model call
     assert "is_compacting" in sql and "compact_next_attempt_at" in sql  # the flag and the wait in the same step
     assert "compact_fail_count" not in sql.split("WHERE")[1]  # a chat is retried once its wait is over, count or not
+    assert "is_dead" in sql.split("WHERE")[1]  # a dead chat is never compacted automatically
     assert db.committed == 1
 
 
@@ -151,7 +158,7 @@ def test_the_transfer_claim_ignores_the_wait_after_a_failure():
     db = _Db(rowcount=1)
     assert asyncio.run(compact_bubble.claim_compacting(db, 1, transfer=True)) is not None
     where = str(db.statements[0].compile(dialect=mysql.dialect())).split("WHERE")[1]
-    assert "is_compacting" in where and "compact_next_attempt_at" not in where
+    assert "is_compacting" in where and "compact_next_attempt_at" not in where and "is_dead" not in where
 
 
 def _release(ok, fail_count=0, started_at=None):
@@ -183,9 +190,30 @@ def test_the_third_failure_locks_the_chat_and_says_so_once():
     _, params, locked_now = _release(False, fail_count=2, started_at=started)
     assert params["compact_fail_count"] == 3 and locked_now is True
     assert params["compact_next_attempt_at"] == started + timedelta(hours=3)
+    assert "is_dead" not in params  # locked, not dead: it still has its last retry
     _, again, locked_again = _release(False, fail_count=3, started_at=started)  # a failed retry after the window
     assert again["compact_fail_count"] == 3 and locked_again is False  # capped at 3, no second alert
     assert again["compact_next_attempt_at"] == started + timedelta(hours=3)
+
+
+def test_a_failed_last_retry_kills_the_chat_and_keeps_the_count_at_three():
+    started = local_time()
+    for count in (3, 5):  # 5: old data above the cap
+        _, params, _ = _release(False, fail_count=count, started_at=started)
+        assert params["is_dead"] is True and params["compact_fail_count"] == 3
+        assert params["compacting_started_at"] == started  # both columns stay filled
+
+
+def test_failures_before_the_last_retry_do_not_kill_the_chat():
+    for count in (0, 1, 2):
+        _, params, _ = _release(False, fail_count=count, started_at=local_time())
+        assert "is_dead" not in params
+
+
+def test_a_success_or_an_empty_run_never_touches_is_dead():
+    for ok in (True, None):
+        _, params, _ = _release(ok, fail_count=3)
+        assert "is_dead" not in params
 
 
 def test_a_failed_run_without_a_known_start_falls_back_to_now():
@@ -770,18 +798,31 @@ def test_datetimes_that_arrive_as_text_from_the_repositories_work_too():
     assert not is_locked(3, (NOW - timedelta(hours=1)).isoformat(sep=" "), NOW)
 
 
-def test_session_reports_the_flag_as_it_is_and_the_lock_from_the_count_and_the_wait():
+def test_session_reports_the_flags_and_the_actions_that_follow_them():
     from schemas.format.chat_assistants import ChatSession
 
     base = {"uid": "u", "topic": "t", "created_at": local_time()}
-    ahead, past = local_time() + timedelta(hours=2), local_time() - timedelta(hours=2)
+    ahead = local_time() + timedelta(hours=2)
     running = ChatSession.format({**base, "is_compacting": True})
-    locked = ChatSession.format({**base, "compact_fail_count": 3, "compact_next_attempt_at": ahead})
-    retrying = ChatSession.format({**base, "compact_fail_count": 3, "compact_next_attempt_at": past})
-    busy_and_locked = ChatSession.format(
-        {**base, "is_compacting": True, "compact_fail_count": 3, "compact_next_attempt_at": ahead}
-    )
-    assert running.is_compacting is True and running.is_locked is False
-    assert locked.is_locked is True and locked.action.can_transfer_knowledge is True  # not full, but locked
-    assert retrying.is_locked is False and retrying.action.can_transfer_knowledge is False
-    assert busy_and_locked.action.can_transfer_knowledge is False  # never while a run is going
+    only_locked = ChatSession.format({**base, "compact_fail_count": 3, "compact_next_attempt_at": ahead})
+    dead = ChatSession.format({**base, "is_dead": True})
+    busy_and_dead = ChatSession.format({**base, "is_dead": True, "is_compacting": True})
+    assert "is_locked" not in running.model_dump()
+    assert running.is_compacting is True and running.is_dead is False
+    assert only_locked.is_dead is False and only_locked.action.can_transfer_knowledge is False  # it waits for its retry
+    assert only_locked.action.can_send_attachment is True
+    assert dead.is_dead is True and dead.action.can_transfer_knowledge is True  # not full, but dead
+    assert dead.action.can_send_attachment is False  # a dead chat takes no message, so no file either
+    assert busy_and_dead.action.can_transfer_knowledge is False  # never while a run is going
+
+
+def test_a_full_chat_can_be_transferred_and_a_full_attachment_list_only_blocks_files():
+    from schemas.format.chat_assistants import ChatSession
+    from schemas.payload.admin_settings import ChatAssistantSettings
+
+    base = {"uid": "u", "topic": "t", "created_at": local_time()}
+    settings = ChatAssistantSettings(max_chat_messages=2, max_unique_attachments=1)
+    full = ChatSession.format({**base, "total_messages": 2}, settings)
+    files_full = ChatSession.format({**base, "total_unique_attachments": 1, "total_messages": 1}, settings)
+    assert full.action.can_transfer_knowledge is True and full.action.can_send_attachment is True
+    assert files_full.action.can_send_attachment is False and files_full.action.can_transfer_knowledge is False

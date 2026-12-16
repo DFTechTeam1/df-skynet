@@ -63,3 +63,8 @@ class UpdateSessionPayload(BaseModel):
     def collapse_whitespace(cls, value: Any) -> Any:
         """Newlines and repeated spaces become one space; a blank topic is left empty and fails `min_length`."""
         return " ".join(value.split()) if isinstance(value, str) else value
+
+
+class ChatReportPayload(BaseModel):
+    year: int = Field(..., ge=2000, le=2100)
+    month: int = Field(..., ge=1, le=12)

@@ -331,3 +331,35 @@ async def test_losing_the_database_before_the_claim_is_reported_too(monkeypatch,
         {"lang": "en", "user_id": int(user_id), "session_id": 1, "session_uid": "u"}
     )
     assert fakes.new == [] and len(fakes.errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_transferring_a_dead_chat_creates_the_new_session_but_the_old_chat_stays_dead(
+    monkeypatch, db_session, chat_ctx, chat_settings, user_id, fakes
+):
+    from datetime import timedelta
+    from sqlalchemy import update
+    from utils import local_time
+
+    model = await chat_settings()
+    session, rows = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    _plan(monkeypatch, model, [_rows(rows[0].id, rows[1].id)])
+    await db_session.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session.id)
+        .values(
+            is_dead=True,
+            compact_fail_count=3,
+            compacting_started_at=local_time(),
+            compact_next_attempt_at=local_time() + timedelta(hours=3),
+        )
+    )  # type: ignore
+    await db_session.commit()
+
+    await transfer_knowledge.compact_transfer(_payload(session, rows, user_id))
+
+    assert len(fakes.new) == 1 and fakes.errors == []
+    old = await _state(db_session, session)
+    assert old.compact_fail_count == 0 and old.compact_next_attempt_at is None  # the summary ended the failure streak
+    assert old.is_dead is True  # but a dead chat never comes back
+    assert old.is_compacting is False

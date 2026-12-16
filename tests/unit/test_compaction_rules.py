@@ -167,25 +167,34 @@ def test_nothing_to_compact_releases_neutrally_without_a_heartbeat(monkeypatch):
     assert calls == [("release", None, STARTED)]
 
 
-def test_a_pre_run_past_its_time_limit_counts_as_a_failed_run(monkeypatch):
+def test_a_slow_run_is_never_cancelled_whatever_its_type(monkeypatch):
+    """PRE, POST and transfer have no time limit of their own: each model call stops at the HTTP caller's timeout."""
+
     async def slow(db, payload, plan, kind):
-        await asyncio.sleep(5)  # cancelled by the time limit long before it ends
-
-    monkeypatch.setattr(compact_queue, "COMPACT_PRE_TIMEOUT_SECONDS", 0.01)
-    calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=slow)
-    asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "PRE"))
-    assert calls[-1] == ("release", False, STARTED)  # the timeout cancelled the run: a failure, so +1 and a wait
-
-
-def test_a_post_run_has_no_time_limit(monkeypatch):
-    async def run(db, payload, plan, kind):
         await asyncio.sleep(0.05)
         return True
 
-    monkeypatch.setattr(compact_queue, "COMPACT_PRE_TIMEOUT_SECONDS", 0.01)  # would cancel it if POST had the limit
-    calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=run)
-    asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "POST"))
-    assert calls[-1] == ("release", True, STARTED)
+    for kind in ("PRE", "POST"):
+        calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=slow)
+        asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, kind))
+        assert calls[-1] == ("release", True, STARTED)
+
+
+def test_a_call_that_hits_the_caller_timeout_counts_as_a_failed_run(monkeypatch):
+    import httpx
+
+    async def times_out(db, payload, plan, kind):
+        raise httpx.ReadTimeout("no answer in 120 seconds")
+
+    calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=times_out)
+    asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "PRE"))
+    assert calls[-1] == ("release", False, STARTED)  # the run failed: +1 and a wait, or dead on the last retry
+
+
+def test_run_plan_has_no_time_limit_parameter():
+    import inspect
+
+    assert list(inspect.signature(chunk_compact.run_plan).parameters) == ["db", "payload", "plan", "compact_type"]
 
 
 def test_a_failure_that_uses_up_the_last_retry_raises_the_lock_alert(monkeypatch):

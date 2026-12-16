@@ -6,7 +6,7 @@ from typing import Any, Optional
 from uuid import UUID, uuid4
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.orm import load_only, selectinload
-from fastapi import Depends, Form, Path, Query, Request, status
+from fastapi import BackgroundTasks, Depends, Form, Path, Query, Request, status
 from fastapi_controller import controller
 from error import ServiceError, BaseError, DataNotFoundError, DataValidationError
 from apps.controller.core import CoreDependencies
@@ -15,9 +15,17 @@ from error import AuthorizationError, BaseError, ServiceError
 from log import logging
 from schemas.payload.feature_management import FeatureTypes
 from schemas.format.openrouter import ChatAssistantResponse, PromptGuardrailResponse
-from schemas.payload.chat_assistants import ContinueSessionPayload, CreateNewSessionPayload, UpdateSessionPayload
+from schemas.payload.chat_assistants import (
+    ChatReportPayload,
+    ContinueSessionPayload,
+    CreateNewSessionPayload,
+    UpdateSessionPayload,
+)
 from middlewares.lang import current_lang
 from services.chat_continue import ContinueChatService
+from services.chat_report import ChatReportService, build_report, send_report_email, summarize
+from apps.secret import TARGET_CHAT_ASSISTANT_EMAILS
+from middlewares.lang import resolve_message
 from services.chat_transfer import TransferKnowledgeService
 from services.pusher import send_chat_insertion
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
@@ -138,6 +146,7 @@ class ChatAssistantsController(CoreDependencies):
                     DfEngineChatSessions.is_compacting,  # type: ignore
                     DfEngineChatSessions.compact_fail_count,  # type: ignore
                     DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                 ),
                 filters=tuple(filters),
                 order_by=(DfEngineChatSessions.updated_at.desc(), DfEngineChatSessions.id.desc()),  # type: ignore
@@ -224,6 +233,7 @@ class ChatAssistantsController(CoreDependencies):
                     DfEngineChatSessions.is_compacting,  # type: ignore
                     DfEngineChatSessions.compact_fail_count,  # type: ignore
                     DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                     DfEngineChatSessions.created_by,
                     Users.image,
                     Employees.nickname,
@@ -1000,6 +1010,7 @@ class ChatAssistantsController(CoreDependencies):
                     DfEngineChatSessions.is_compacting,  # type: ignore
                     DfEngineChatSessions.compact_fail_count,  # type: ignore
                     DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                 ),
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
@@ -1033,10 +1044,69 @@ class ChatAssistantsController(CoreDependencies):
         return response
 
     @controller.post(
+        "/chat-assistants/reports",
+        summary="Email the monthly chat assistant report.",
+        description=(
+            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200: `data.sent` tells whether anything was sent, and the message says why. Rate limited per user and IP; beyond the limit it answers 429."
+        ),
+        status_code=status.HTTP_200_OK,
+        tags=["Chat Assistants"],
+        response_model=Response,
+        dependencies=[
+            Depends(
+                rate_limit(
+                    times=2, seconds=60, message="chat_message_rate_limit_exceeded", context={"times": 2, "seconds": 60}
+                )
+            )
+        ],
+    )
+    async def chat_assistants_to_email_monthly_report(
+        self, schema: ChatReportPayload, background_tasks: BackgroundTasks
+    ) -> Response:
+        response = Response()
+        try:
+            report = ChatReportService(self.db)
+            data = await report.collect(schema.year, schema.month)
+            lang = current_lang.get()
+            fmt = {"year": schema.year, "month": schema.month, "count": len(TARGET_CHAT_ASSISTANT_EMAILS)}
+            if not data["sessions"]:
+                response.message = resolve_message("chat_report_no_data", lang).format(**fmt)
+                response.data = {"sent": False, "sessions": 0}
+                return response
+            mail = await report.mail_settings()
+            if not (mail and TARGET_CHAT_ASSISTANT_EMAILS):
+                logging.warning("chat report not sent: mail settings or TARGET_CHAT_ASSISTANT_EMAILS missing")
+                response.message = resolve_message("chat_report_not_configured", lang)
+                response.data = {"sent": False, "sessions": len(data["sessions"])}
+                return response
+            rows = summarize(data["sessions"])
+            background_tasks.add_task(
+                send_report_email,
+                schema.year,
+                schema.month,
+                list(TARGET_CHAT_ASSISTANT_EMAILS),
+                mail,
+                *build_report(schema.year, schema.month, data),
+            )
+            response.message = resolve_message("chat_report_queued", lang).format(**fmt)
+            response.data = {
+                "sent": True,
+                "projects": len({r["project"] for r in rows}),
+                "people": len({r["person"] for r in rows}),
+                "sessions": len(data["sessions"]),
+            }
+        except BaseError:
+            raise
+        except Exception:
+            logging.error(traceback.format_exc())
+            raise ServiceError()
+        return response
+
+    @controller.post(
         "/chat-assistants/{session_uid}",
         summary="Continue chat session.",
         description=(
-            "Sends a new message into an existing chat session. The assistant sees the whole conversation so far (earlier replies and images included), so the user can build on the earlier context. When the assistant has asked whether to write the prompt now and the user says yes, send that answer with `generate_prompt` set to true: the assistant then writes the final prompt from the whole chat, including the attached images. This only works while such a question is waiting; otherwise the request is refused. The message is queued like in a new session: prompt guardrails run first when they are active, then the assistant answers, and a `chat-response` push announces the reply. Only the session's creator can do this; an archived session, or one that already holds the maximum number of messages, is rejected. It is also refused (422) while the chat is being compacted, and while the chat is locked: its summary failed 3 times in a row and the wait after the last failure is still running (`chat_assistant_compaction_locked`); the user can then use transfer knowledge or start a new chat, and the chat takes messages again once the wait is over. Returns the uid of the message that was stored. Rate limited per user and IP; beyond the limit it answers 429."
+            "Sends a new message into an existing chat session. The assistant sees the whole conversation so far (earlier replies and images included), so the user can build on the earlier context. When the assistant has asked whether to write the prompt now and the user says yes, send that answer with `generate_prompt` set to true: the assistant then writes the final prompt from the whole chat, including the attached images. This only works while such a question is waiting; otherwise the request is refused. The message is queued like in a new session: prompt guardrails run first when they are active, then the assistant answers, and a `chat-response` push announces the reply. Only the session's creator can do this; an archived session, or one that already holds the maximum number of messages, is rejected. It is also refused (422) while the chat is being compacted, once the chat is dead (`chat_assistant_dead`: its last compaction retry failed, only transfer knowledge or a new chat are left), and while the chat is locked: its summary failed 3 times in a row and the wait after the last failure is still running (`chat_assistant_compaction_locked`); the user can then use transfer knowledge or start a new chat, and the chat takes messages again once the wait is over. Returns the uid of the message that was stored. Rate limited per user and IP; beyond the limit it answers 429."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -1092,6 +1162,7 @@ class ChatAssistantsController(CoreDependencies):
                     DfEngineChatSessions.is_compacting,  # type: ignore
                     DfEngineChatSessions.compact_fail_count,  # type: ignore
                     DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                 ),
                 filters=(DfEngineChatSessions.uid == str(session_uid),),
                 context={"uid": str(session_uid)},
@@ -1126,7 +1197,7 @@ class ChatAssistantsController(CoreDependencies):
         "/chat-assistants/{session_uid}/resend/{chat_uid}",
         summary="Resend a chat message.",
         description=(
-            "Sends a user message that did not get an answer again. `chat_uid` is the user message whose `action.can_resend` is true (its status code is not 200: blocked by the guardrail, or the assistant failed). The failed message and its error reply stay in the chat; a new copy of the message (same text and files) is stored and queued like in a new session, and the assistant sees the conversation as it was right before the failed message. Prompt guardrails run first when they are active, then the assistant answers, and a `chat-response` push announces the reply. Only the session's creator can do this; an archived session, or one that already holds the maximum number of messages, is rejected. Like continue, it is refused (422) while the chat is being compacted or locked by failed compactions. Returns the uid of the new message."
+            "Sends a user message that did not get an answer again. `chat_uid` is the user message whose `action.can_resend` is true (its status code is not 200: blocked by the guardrail, or the assistant failed). The failed message and its error reply stay in the chat; a new copy of the message (same text and files) is stored and queued like in a new session, and the assistant sees the conversation as it was right before the failed message. Prompt guardrails run first when they are active, then the assistant answers, and a `chat-response` push announces the reply. Only the session's creator can do this; an archived session, or one that already holds the maximum number of messages, is rejected. Like continue, it is refused (422) while the chat is being compacted, dead or locked by failed compactions. Returns the uid of the new message."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -1157,6 +1228,7 @@ class ChatAssistantsController(CoreDependencies):
                         DfEngineChatSessions.is_compacting,  # type: ignore
                         DfEngineChatSessions.compact_fail_count,  # type: ignore
                         DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                        DfEngineChatSessions.is_dead,  # type: ignore
                         DfEngineChatSessions.project_id,  # type: ignore
                         DfEngineChatSessions.menu_id,  # type: ignore
                     ),
@@ -1188,6 +1260,10 @@ class ChatAssistantsController(CoreDependencies):
             if session["is_compacting"]:
                 logging.warning(f"{log_prefix} chat is being compacted")
                 raise DataValidationError(message="chat_assistant_compacting_in_progress")
+            # Dead: the last compaction retry failed, the chat can no longer be continued
+            if session["is_dead"]:
+                logging.warning(f"{log_prefix} chat is dead after failed compactions")
+                raise DataValidationError(message="chat_assistant_dead")
             # Locked: the compaction retries are used up and the wait after the last one is still running
             if is_locked(session["compact_fail_count"], session["compact_next_attempt_at"], local_time()):
                 logging.warning(f"{log_prefix} chat is locked after failed compactions")
@@ -1633,8 +1709,8 @@ class ChatAssistantsController(CoreDependencies):
         summary="Transfer a chat's knowledge into a new session.",
         description=(
             "Carries a chat on in a new session. It only opens for a chat that cannot go on: one that holds the "
-            "maximum number of successful messages, or one that is locked because its summary failed 3 times in a row "
-            "and the wait after the last failure is still running; otherwise it answers 422. It also answers 422 while "
+            "maximum number of successful messages, or one that is dead (`is_dead`: its last compaction retry failed); "
+            "a chat that is only locked, waiting for its retry, is not enough. Otherwise it answers 422. It also answers 422 while "
             "the chat is being compacted, and with the same project, API key and cost-limit errors as continue. The "
             "response carries no data: everything runs in the background. The chat is summarised up to its last "
             "message (its latest summary plus every message after it, in chunks when that is too much for the model), "

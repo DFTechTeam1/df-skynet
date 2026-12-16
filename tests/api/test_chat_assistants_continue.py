@@ -297,3 +297,41 @@ async def test_continue_when_the_queue_is_down_fails_the_saved_message_so_it_can
     ).scalar_one()
     assert row.status_code == 502  # the FE offers resend at once
     assert chat_calls.insertions[-1] == ("success", str(session.uid), row.uid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours", [2, -1, None])
+async def test_continue_on_a_dead_chat_is_422_and_nothing_is_saved_whatever_its_wait(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, hours
+):
+    """The last compaction retry failed: dead for good, even when the wait after the last failure is over or empty."""
+    from datetime import timedelta
+
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await _failed_compactions(db_session, session, 3, local_time() + timedelta(hours=hours) if hours else None)
+    await db_session.execute(
+        update(DfEngineChatSessions).where(DfEngineChatSessions.id == session.id).values(is_dead=True)  # type: ignore
+    )
+    await db_session.commit()
+    count = await _count(db_session, session.id)
+    resp = await authed_client.call("POST", _url(session), json={"content": "and now?"}, raise_for_status=False)
+    assert resp.status_code == 422
+    assert resp.json()["message"] == resolve_message("chat_assistant_dead", "en")
+    assert chat_calls.events == [] and await _count(db_session, session.id) == count
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_is_compacting_answers_compacting_before_dead(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings()
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await db_session.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session.id)
+        .values(is_dead=True, is_compacting=True)  # type: ignore
+    )
+    await db_session.commit()
+    resp = await authed_client.call("POST", _url(session), json={"content": "x"}, raise_for_status=False)
+    assert resp.json()["message"] == resolve_message("chat_assistant_compacting_in_progress", "en")

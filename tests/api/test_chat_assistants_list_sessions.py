@@ -1,7 +1,7 @@
 import json
 import pytest
 from sqlalchemy import update
-from services.mysql.model import DfEngineSettings
+from services.mysql.model import DfEngineChatSessions, DfEngineSettings
 from tests.helpers import attach_upload, make_chat_session
 
 
@@ -68,3 +68,26 @@ async def test_list_blocks_attachments_once_the_file_limit_is_reached(
     assert (
         action["can_send_attachment"] is False and action["can_transfer_knowledge"] is False
     )  # full files only block uploads
+
+
+@pytest.mark.asyncio
+async def test_list_shows_a_dead_chat_as_dead_that_can_only_be_transferred(
+    authed_client, db_session, chat_ctx, chat_settings, user_id
+):
+    """`is_dead` replaces `is_locked`: a dead chat can transfer its knowledge and can no longer take files."""
+    await chat_settings(max_chat_messages=500)
+    dead, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "yo")])
+    alive, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "yo")])
+    await db_session.execute(
+        update(DfEngineChatSessions).where(DfEngineChatSessions.id == dead.id).values(is_dead=True)
+    )  # type: ignore
+    await db_session.commit()
+
+    data = (await authed_client.call("GET", _url(chat_ctx, "?itemsPerPage=100"))).json()["data"]
+    items = {item["uid"]: item for item in data["paginated"]}
+    assert "is_locked" not in items[dead.uid]
+    assert items[dead.uid]["is_dead"] is True and items[alive.uid]["is_dead"] is False
+    assert items[dead.uid]["action"]["can_transfer_knowledge"] is True
+    assert items[dead.uid]["action"]["can_send_attachment"] is False
+    assert items[alive.uid]["action"]["can_transfer_knowledge"] is False
+    assert items[alive.uid]["action"]["can_send_attachment"] is True

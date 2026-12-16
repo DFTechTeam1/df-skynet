@@ -6,13 +6,12 @@ from error import AuthorizationError, DataValidationError
 from log import logging
 from middlewares.lang import current_lang
 from services.chat_project_access import ProjectChatAccess, load_admin_settings
-from services.compacting import check_transfer_allowed, is_locked
+from services.compacting import check_transfer_allowed
 from services.mysql.model import DfEngineChatAssistants, DfEngineChatSessions
 from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_sessions import ChatSessionRepository
 from services.rmq.publisher import publish_message
 from static.variables.chat_assistant import COMPACT_QUEUE_NAME, COMPACT_TRANSFER
-from utils import local_time
 
 
 class TransferKnowledgeService:
@@ -61,8 +60,7 @@ class TransferKnowledgeService:
                     DfEngineChatSessions.created_by,  # type: ignore
                     DfEngineChatSessions.project_id,  # type: ignore
                     DfEngineChatSessions.is_compacting,  # type: ignore
-                    DfEngineChatSessions.compact_fail_count,  # type: ignore
-                    DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                 ),
                 selectinload(DfEngineChatSessions.chat_assistants).options(  # type: ignore
                     load_only(
@@ -90,8 +88,8 @@ class TransferKnowledgeService:
         return settings
 
     def _check_transferable(self, session: dict[str, Any], chat_assistant_settings: dict[str, Any]) -> None:
-        """Only a chat that cannot go on can be transferred: full, or locked by failed compactions; and not while a
-        compaction is running."""
+        """Only a chat that cannot go on can be transferred: full, or dead after its last compaction retry failed; and
+        not while a compaction is running."""
         total_success = sum(
             1
             for row in session["chat_assistants"]
@@ -100,6 +98,6 @@ class TransferKnowledgeService:
         check_transfer_allowed(
             total_success=total_success,
             max_messages=chat_assistant_settings["max_chat_messages"],
-            locked=is_locked(session["compact_fail_count"], session["compact_next_attempt_at"], local_time()),
+            is_dead=bool(session["is_dead"]),
             is_compacting=bool(session["is_compacting"]),
         )

@@ -115,6 +115,7 @@ class ContinueChatService:
                     DfEngineChatSessions.is_compacting,  # type: ignore
                     DfEngineChatSessions.compact_fail_count,  # type: ignore
                     DfEngineChatSessions.compact_next_attempt_at,  # type: ignore
+                    DfEngineChatSessions.is_dead,  # type: ignore
                     DfEngineChatSessions.params,  # type: ignore
                     DfEngineChatSessions.project_id,  # type: ignore
                     DfEngineChatSessions.menu_id,  # type: ignore
@@ -125,6 +126,7 @@ class ContinueChatService:
                         DfEngineChatAssistants.role,  # type: ignore
                         DfEngineChatAssistants.content,  # type: ignore
                         DfEngineChatAssistants.status_code,  # type: ignore
+                        DfEngineChatAssistants.reply_to_id,  # type: ignore
                         DfEngineChatAssistants.will_generate_prompt,  # type: ignore
                         DfEngineChatAssistants.estimated_completion_token,  # type: ignore
                     ),
@@ -147,11 +149,16 @@ class ContinueChatService:
         return session
 
     def _check_chat_open(self, session: dict[str, Any]) -> None:
-        """A chat takes no message while a compaction runs, or while its failed compactions have it locked."""
+        """A chat takes no message while a compaction runs, once it is dead, or while its failed compactions have it
+        locked."""
         # Compacting blocks the chat while a run is going; a dead worker's flag is freed by the compact reaper
         if session["is_compacting"]:
             logging.warning(f"{self.log_prefix} chat is being compacted")
             raise DataValidationError(message="chat_assistant_compacting_in_progress")
+        # Dead: the last compaction retry failed, the chat can no longer be continued
+        if session["is_dead"]:
+            logging.warning(f"{self.log_prefix} chat is dead after failed compactions")
+            raise DataValidationError(message="chat_assistant_dead")
         # Locked: the compaction retries are used up and the wait after the last one is still running
         if is_locked(session["compact_fail_count"], session["compact_next_attempt_at"], local_time()):
             logging.warning(f"{self.log_prefix} chat is locked after failed compactions")
@@ -165,6 +172,18 @@ class ContinueChatService:
         ):
             logging.warning(f"{self.log_prefix} generate_prompt without a waiting question")
             raise DataValidationError(message="chat_assistant_not_generatable")
+        # A "yes" already sent and still unanswered holds the question: a second click is refused, not queued twice.
+        # A failed "yes" has its own status_code set, so the user can resend it.
+        if schema.generate_prompt:
+            rows = sorted(history_rows, key=lambda r: r["id"])
+            asked = max(r["id"] for r in rows if r["role"] == "assistant" and r["will_generate_prompt"])
+            answered = {r["reply_to_id"] for r in rows if r["role"] == "assistant"}
+            if any(
+                r["role"] == "user" and r["id"] > asked and (r["status_code"] or 200) == 200 and r["id"] not in answered
+                for r in rows
+            ):
+                logging.warning(f"{self.log_prefix} generate_prompt already in progress")
+                raise DataValidationError(message="chat_assistant_generate_in_progress")
 
     async def _load_settings(self) -> ChatSettings:
         """Admin settings: assistant model, guardrails, global class limits and chat limits. The model and the chat

@@ -109,19 +109,31 @@ async def test_an_archived_full_chat_can_still_be_transferred(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "count, hours, status_code",
-    [
-        (3, 3, 200),  # locked: the retries are used up and the wait is still running
-        (5, 3, 200),  # old data above 3 is locked the same way
-        (3, -1, 422),  # the wait is over: the next message retries instead
-        (2, 3, 422),  # a retry is left
-        (0, 0, 422),  # never failed, not full
-    ],
-)
-async def test_a_chat_locked_by_failed_compactions_can_be_transferred_before_it_is_full(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, count, hours, status_code
+@pytest.mark.parametrize("hours", [3, -1, None])
+async def test_a_dead_chat_can_be_transferred_before_it_is_full_whatever_its_wait(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, hours
 ):
+    """Dead = its last compaction retry failed. Only the flag counts, not `compact_next_attempt_at`."""
+    await chat_settings(max_chat_messages=500)
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await _set(
+        db_session,
+        session,
+        is_dead=True,
+        compact_fail_count=3,
+        compacting_started_at=local_time(),
+        compact_next_attempt_at=local_time() + timedelta(hours=hours) if hours else None,
+    )
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 200 and len(chat_calls.published) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count, hours", [(3, 3), (5, 3), (3, -1), (2, 3), (0, 0)])
+async def test_a_chat_that_is_only_locked_or_failing_cannot_be_transferred_before_it_is_full(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, count, hours
+):
+    """Not full and not dead: a locked chat waits for its retry (or a new session), whatever its failure streak."""
     await chat_settings(max_chat_messages=500)
     session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
     if count:
@@ -133,8 +145,8 @@ async def test_a_chat_locked_by_failed_compactions_can_be_transferred_before_it_
             compact_next_attempt_at=local_time() + timedelta(hours=hours),
         )
     resp = await _post(authed_client, session)
-    assert resp.status_code == status_code
-    assert len(chat_calls.published) == (1 if status_code == 200 else 0)
+    assert resp.status_code == 422 and chat_calls.published == []
+    assert resp.json()["message"].startswith("This chat can't be transferred yet")
 
 
 @pytest.mark.asyncio
@@ -144,6 +156,18 @@ async def test_transfer_while_the_chat_is_compacting_is_422(
     await chat_settings(max_chat_messages=2)
     session, _ = _full_chat(chat_ctx, user_id)
     await _set(db_session, session, is_compacting=True, compacting_started_at=local_time())
+    resp = await _post(authed_client, session)
+    assert resp.status_code == 422 and chat_calls.published == []
+    assert resp.json()["message"] == resolve_message("chat_assistant_compacting_in_progress", "en")
+
+
+@pytest.mark.asyncio
+async def test_a_dead_chat_that_is_compacting_cannot_be_transferred_yet(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings(max_chat_messages=500)
+    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    await _set(db_session, session, is_dead=True, is_compacting=True, compacting_started_at=local_time())
     resp = await _post(authed_client, session)
     assert resp.status_code == 422 and chat_calls.published == []
     assert resp.json()["message"] == resolve_message("chat_assistant_compacting_in_progress", "en")
