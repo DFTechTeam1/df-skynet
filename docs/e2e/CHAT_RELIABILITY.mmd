@@ -1,17 +1,19 @@
 flowchart TD
-    A([User sends or resends a message]) --> G0{"Chat compacting? fresh lease only"}
+    A([User sends or resends a message]) --> G0{"Chat compacting? (is_compacting)"}
     G0 -- yes --> E422[422 compacting in progress, nothing saved]
-    G0 -- no --> G1{"Continue only: last message of the chat still waiting for its reply?"}
-    G1 -- yes --> E422b[422 message in progress, nothing saved]
+    G0 -- no --> GD{"Dead? (is_dead)"}
+    GD -- yes --> E422d[422 chat dead, nothing saved]
+    GD -- no --> G1{"Locked? 3 failed compactions and the wait is still running"}
+    G1 -- yes --> E422b[422 compaction locked, nothing saved]
     G1 -- no --> SAVE[Save the user row and commit]
     SAVE --> PUB{Queue publish ok?}
     PUB -- no --> FQ[Mark the row 502, push chat-insertion, answer 503: the user can resend]
-    PUB -- yes --> D{"Claim the chat: free or lease expired, and not backing off?"}
+    PUB -- yes --> D{"Claim the chat: not compacting and the wait is over?"}
 
-    D -- no, busy or backing off --> H
-    D -- yes --> E[PRE under a 20s limit]
+    D -- no, busy or waiting --> H
+    D -- yes --> E[PRE, heartbeat while it runs, no limit of its own]
     E -- ok --> F[Save summary, fail count = 0, next attempt = none]
-    E -- fail or timeout --> FB["fail count + 1, next attempt = now + min(30s x 2^n, 15 min)"]
+    E -- fail or timeout --> FB["fail count + 1 (max 3), next attempt = start + N hours; the 3rd locks the chat and alerts Slack; a failure at 3 marks it dead"]
     E -- nothing to compact --> I
     F --> I[Release the chat]
     FB --> I
@@ -35,20 +37,25 @@ flowchart TD
     L --> PUSH[Push chat-insertion and chat-response]
     MF --> PUSH
     DL --> PUSH
-    L --> N[Publish POST compact: no time limit, same backoff]
+    L --> N[Publish POST compact: no time limit, same wait]
     N --> D
 
     SIG["SIGTERM: stop taking messages, finish in-flight ones, up to 150s"] -.-> J
     REAP["Chat reaper every 5 min: user row 10 min to 24 h old, status 200, no linked reply"] --> MF2[Insert 502 reply with reply_to_id, then push]
     MF2 -- duplicate, a real reply won --> ACK
+    CREAP["Compact reaper every 30s: flagged, older than 30s, no heartbeat key"] --> CFREE[Free is_compacting, no failure counted]
 
-    T([Transfer knowledge]) --> U{Compaction holding the chat? fresh lease only}
-    U -- yes --> U1[422 compacting in progress]
-    U -- no --> U2[Continue with the other guards]
+    T([Transfer knowledge]) --> U{"Full or dead, and not compacting?"}
+    U -- no --> U1[422 not ready or compacting in progress]
+    U -- yes --> U2[Check project, key and cost like continue]
+    U2 --> U3[Publish XFER, answer with no data]
+    U3 --> U4["Worker: claim, summarise all of the chat, then create the new session"]
+    U4 -- ok --> U5[Push new-session with the new uid]
+    U4 -- fail --> U6[Push new-session with an error, create nothing]
 
     classDef new fill:#dfd,stroke:#080
     classDef chg fill:#ffe9b3,stroke:#b80
     classDef bad fill:#fdd,stroke:#c00
-    class G1,PUB,FB,E,R,CL,MF,RS,LOST,SIG,REAP,MF2,ACK,TPL new
+    class G1,PUB,FB,E,R,CL,MF,RS,LOST,SIG,REAP,MF2,ACK,TPL,CREAP,CFREE,U2,U3,U4,U5,U6 new
     class G0,D,F,L,U,I chg
-    class E422,E422b,FQ,U1,DL bad
+    class E422,E422b,E422d,FQ,U1,DL,U6 bad

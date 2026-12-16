@@ -1,12 +1,12 @@
 import json
 from datetime import timedelta
 from sqlalchemy.orm import load_only
-from schemas.format.model_options import ModelAction, ModelRecord
+from schemas.format.model_options import HIDDEN_MODEL_WORDS, ModelAction, ModelRecord
 from typing import Optional, Literal
 from uuid import UUID, uuid4
 from fastapi import status, Depends, Path, Query, Request
 from fastapi_controller import controller
-from sqlalchemy import func
+from sqlalchemy import func, not_, or_
 from apps.controller.core import CoreDependencies
 from apps.dependency.rate_limitter import rate_limit
 from schemas.payload.model_management import SetModelEnabledPayload
@@ -139,7 +139,8 @@ class ModelOptionsController(CoreDependencies):
             "Returns AI models still available from the provider, paginated and sorted by type, then name. "
             "Pass `type` to restrict to one kind of model, `search` to filter by name, and/or "
             "`is_enabled=true` to view only enabled ones. Removed models are included unless "
-            "`is_deleted=true` is passed, which lists only the removed ones."
+            "`is_deleted=true` is passed, which lists only the removed ones. Models whose name or model id "
+            "contains `free`, `batch` or `beta` (any case) are never listed, for any type."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Model Management"],
@@ -176,7 +177,19 @@ class ModelOptionsController(CoreDependencies):
             f"[get-models] user={self.user['user_id']} type={type} search={search!r} "
             f"is_enabled={is_enabled} is_deleted={is_deleted} page={page} items_per_page={itemsPerPage}"
         )
-        filters = (DfEngineModelOptions.is_available.is_(True),)  # type: ignore
+        # Never list a model whose name or model id contains one of the hidden words (any case), for any type
+        filters = (
+            DfEngineModelOptions.is_available.is_(True),  # type: ignore
+            *(
+                not_(
+                    or_(
+                        DfEngineModelOptions.name.icontains(word, autoescape=True),  # type: ignore
+                        DfEngineModelOptions.model_id.icontains(word, autoescape=True),  # type: ignore
+                    )
+                )
+                for word in HIDDEN_MODEL_WORDS
+            ),
+        )
         try:
             key = self.cache_key.model_pagination_refactored(
                 page=page,

@@ -10,6 +10,7 @@ from sqlalchemy import event, select
 from apps.secret import REDIS_HOST, REDIS_PASSWORD, REDIS_PORT
 from error import AuthenticationError, ServiceError
 from log import logging
+from schemas.format.model_options import HIDDEN_MODEL_WORDS
 from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations
 
 
@@ -510,7 +511,9 @@ class CacheKeys:
         is_enabled: Optional[bool] = None,
         is_deleted: Optional[bool] = None,
     ) -> str:
-        return f"models:pagination:page={page}:itemsPerPage={itemsPerPage}:search={search}:type={type}:is_enabled={is_enabled}:is_deleted={is_deleted}"
+        # The hidden words are part of the key: a page cached before the list started hiding them is never served
+        hidden = ",".join(HIDDEN_MODEL_WORDS)
+        return f"models:pagination:page={page}:itemsPerPage={itemsPerPage}:search={search}:type={type}:is_enabled={is_enabled}:is_deleted={is_deleted}:hidden={hidden}"
 
     def setting_pattern(self) -> str:
         return "settings:*"

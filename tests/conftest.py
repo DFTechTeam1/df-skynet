@@ -748,8 +748,11 @@ def chat_calls(monkeypatch):
         calls.events.append("insertion")
         calls.insertions.append((status, session_uid, user_chat_uid))
 
-    monkeypatch.setattr("apps.controller.chat_assistants.publish_message", publish)
-    monkeypatch.setattr("apps.controller.chat_assistants.send_chat_insertion", insertion)
+    # create and resend still live in the controller module; continue and transfer have their own service
+    for module in ("apps.controller.chat_assistants", "services.chat_continue"):
+        monkeypatch.setattr(f"{module}.publish_message", publish)
+        monkeypatch.setattr(f"{module}.send_chat_insertion", insertion)
+    monkeypatch.setattr("services.chat_transfer.publish_message", publish)
     return calls
 
 

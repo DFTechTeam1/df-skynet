@@ -136,7 +136,7 @@ celery -A services.celery_app:celery_app worker -Q thumbnail --concurrency=1 -n 
 celery -A services.celery_app:celery_app beat      # periodic udin_sweep, generation_reaper, search_backfill
 ```
 
-Run the standalone scheduled scripts with `sh script/run_cronjob.sh --env dev --path cronjob/sync_models.py` (also `cronjob/rotate_api_key.py`).
+Run the standalone scheduled scripts with `sh script/run_cronjob.sh --env dev --path cronjob/sync_models.py` (also `cronjob/rotate_api_key.py`). `cronjob/chat_report.py` emails the current month's chat assistant report; schedule it with the crontab line in its docstring (29th, 00:01).
 
 In Docker (dev/staging/prod) the stack, workers, beat and Flower are defined in the workspace's `erp_infra/` repo, not here.
 

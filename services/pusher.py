@@ -93,3 +93,19 @@ def send_chat_insertion(status: Literal["success", "failed"], session_uid: str, 
         get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-insertion", {"s": status, "cid": chat_uid})
     except Exception:
         logging.exception(f"pusher chat insertion failed session_uid={session_uid} chat_uid={chat_uid}")
+
+
+def send_new_session(session_uid: str, new_session_uid: str) -> None:
+    """Transfer knowledge is done: tells the FE, on the channel of the chat it came from, which new session to open."""
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "new-session", {"uid": new_session_uid})
+    except Exception:
+        logging.exception(f"pusher new session failed session_uid={session_uid} new_session_uid={new_session_uid}")
+
+
+def send_new_session_error(user_id: int, message: str) -> None:
+    """Transfer knowledge failed: tells the FE why, on the user's own channel (no new session exists to point at)."""
+    try:
+        get_pusher().trigger(f"chat-assistant-{user_id}", "new-session", {"error": message})
+    except Exception:
+        logging.exception(f"pusher new session error failed user_id={user_id}")

@@ -3,9 +3,8 @@ from datetime import datetime, timedelta
 from typing import Any, Optional, Union
 from error import DataValidationError
 from static.variables.chat_assistant import (
-    COMPACT_BACKOFF_BASE_SECONDS,
-    COMPACT_BACKOFF_MAX_SECONDS,
-    COMPACT_LEASE_SECONDS,
+    COMPACT_MAX_FAILS,
+    COMPACT_RETRY_HOURS_PER_FAIL,
     PARAMS_INSTRUCTION,
 )
 
@@ -33,16 +32,17 @@ def as_datetime(value: Union[datetime, str, None]) -> Optional[datetime]:
     return datetime.fromisoformat(value) if isinstance(value, str) else value
 
 
-def lease_held(is_compacting: bool, started_at: Union[datetime, str, None], now: datetime) -> bool:
-    """A compaction holds the chat only while its lease is fresh: a worker that died leaves `is_compacting` behind
-    (a flag with no start time, set before leases existed, counts as stale too)."""
-    started_at = as_datetime(started_at)
-    return bool(is_compacting and started_at and now - started_at < timedelta(seconds=COMPACT_LEASE_SECONDS))
+def is_locked(fail_count: int, next_attempt: Union[datetime, str, None], now: datetime) -> bool:
+    """A chat is locked while its last failed compaction used up the retries (`COMPACT_MAX_FAILS` in a row) and the
+    wait that followed is still running. Once that window has passed the chat takes messages again and the next one
+    retries the compaction; a NULL next attempt means no wait (old data), so it is never locked."""
+    next_attempt = as_datetime(next_attempt)
+    return bool(fail_count >= COMPACT_MAX_FAILS and next_attempt and next_attempt > now)
 
 
-def next_attempt_delay(fail_count: int) -> int:
-    """Seconds to leave the chat alone after `fail_count` failed compactions in a row: 60, 120, 240 ... up to the cap."""
-    return min(COMPACT_BACKOFF_BASE_SECONDS * 2**fail_count, COMPACT_BACKOFF_MAX_SECONDS)
+def next_attempt_at(started_at: datetime, fail_count: int) -> datetime:
+    """When a failed run may be tried again: its start plus one hour per failure in a row, 3 at most."""
+    return started_at + timedelta(hours=COMPACT_RETRY_HOURS_PER_FAIL * min(fail_count, COMPACT_MAX_FAILS))
 
 
 def split_into_chunks(
@@ -77,13 +77,13 @@ def split_into_chunks(
     return chunks
 
 
-def check_transfer_allowed(total_success: int, max_messages: int, is_compacting: bool, has_summary: bool) -> None:
-    """Transfer knowledge needs a full chat (successful user + assistant rows) and a finished summary."""
-    if total_success < max_messages:
+def check_transfer_allowed(total_success: int, max_messages: int, is_dead: bool, is_compacting: bool) -> None:
+    """Transfer knowledge is for a chat that cannot go on: it holds the maximum number of successful messages (user and
+    assistant rows) or it is dead, and it is not being compacted right now. A chat that is only locked by failed
+    compactions waits for its retry. No summary is needed: the transfer compacts the chat itself."""
+    if total_success < max_messages and not is_dead:
         raise DataValidationError(
             message="chat_assistant_transfer_not_ready", context={"current": total_success, "max": max_messages}
         )
     if is_compacting:
         raise DataValidationError(message="chat_assistant_compacting_in_progress")
-    if not has_summary:
-        raise DataValidationError(message="chat_assistant_transfer_no_summary")

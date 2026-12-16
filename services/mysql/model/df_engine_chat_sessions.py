@@ -28,6 +28,7 @@ class DfEngineChatSessions(SQLModel, table=True):
         default_factory=dict, sa_column=Column(JSON, nullable=False, server_default=text("(JSON_OBJECT())"))
     )
     is_compacting: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
+    is_dead: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
     compacting_started_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))
     compact_fail_count: int = Field(
         default=0, sa_column=Column(SMALLINT(unsigned=True), nullable=False, server_default="0")

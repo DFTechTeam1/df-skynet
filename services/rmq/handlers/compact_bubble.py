@@ -1,16 +1,17 @@
+import asyncio
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, AsyncGenerator, Optional
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from log import logging
 from schemas.format.openrouter import Message, TransferKnowledgeResponse
 from services.chat_assistants import call_chat_completions, default_max_completion_tokens, max_token_model
 from services.chat_transcript import build_transcript
-from services.compacting import needs_compact, next_attempt_delay, split_into_chunks
+from services.compacting import needs_compact, next_attempt_at, split_into_chunks
 from services.mysql import get_usd_rate
 from services.mysql.model import (
     DfEngineApiKeys,
@@ -20,6 +21,7 @@ from services.mysql.model import (
     DfEngineModelOptions,
 )
 from services.pusher import send_compacting_session
+from services.redis import client as redis_client
 from services.repository.bubble_compacts import BubbleCompactRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.model_options import ModelOptionRepository
@@ -27,7 +29,10 @@ from services.token_estimate import estimate_completion_token
 from utils import local_time
 from static.variables.chat_assistant import (
     COMPACT_INSTRUCTION,
-    COMPACT_LEASE_SECONDS,
+    COMPACT_HEARTBEAT_INTERVAL_SECONDS,
+    COMPACT_HEARTBEAT_KEY,
+    COMPACT_HEARTBEAT_TTL_SECONDS,
+    COMPACT_MAX_FAILS,
     COMPACT_PROGRESS_END,
     COMPACT_PROGRESS_START,
     PREVIOUS_SUMMARY_PREFIX,
@@ -54,8 +59,11 @@ async def get_latest_compact(db: AsyncSession, session_id: int) -> Optional[dict
     )
 
 
-async def plan_compact(db: AsyncSession, session_id: int, up_to_row_id: int) -> Optional[CompactPlan]:
-    """Rows after the latest summary, up to and including `up_to_row_id`. None when it is not time to compact yet."""
+async def plan_compact(
+    db: AsyncSession, session_id: int, up_to_row_id: int, force: bool = False
+) -> Optional[CompactPlan]:
+    """Rows after the latest summary, up to and including `up_to_row_id`. None when it is not time to compact yet.
+    `force` skips the token-budget check (transfer knowledge compacts whatever is there, however small)."""
     latest = await get_latest_compact(db, session_id)
     rows = await ChatAssistantRepository(db).get_chat_assistant(
         columns=(
@@ -87,7 +95,7 @@ async def plan_compact(db: AsyncSession, session_id: int, up_to_row_id: int) -> 
     budget = max_token_model(context_length, model_max_completion)
     cap = default_max_completion_tokens(context_length, model_max_completion)
     summary_tokens = (latest["actual_completion_token"] or latest["estimated_completion_token"]) if latest else 0
-    if not needs_compact(summary_tokens, rows, budget):
+    if not force and not needs_compact(summary_tokens, rows, budget):
         return None
 
     chunks = split_into_chunks(rows, summary_tokens, cap, budget)
@@ -96,52 +104,115 @@ async def plan_compact(db: AsyncSession, session_id: int, up_to_row_id: int) -> 
     )
 
 
-async def claim_compacting(db: AsyncSession, session_id: int) -> bool:
+async def claim_compacting(db: AsyncSession, session_id: int, transfer: bool = False) -> Optional[datetime]:
     """Takes the chat for compaction in one conditional UPDATE: of two runs for the same chat only one changes the
-    row (rowcount 1), the other must skip. No row lock is held during the long model call; the flag plus its start
-    time is the lease. A chat is free when no run holds it, when the holder's lease ran out (a dead worker), and when
-    it is not waiting out a failed compaction (`compact_next_attempt_at`)."""
+    row, the other must skip. No row lock is held during the long model call. Returns the start time written (the run
+    keeps it in memory, see `release_compacting`), or None when the chat was not free.
+
+    A chat is free when no run holds it, it is not dead, and it is not waiting out a failed compaction
+    (`compact_next_attempt_at` is empty or past, which is also what lets a retry happen once the wait is over). A
+    transfer ignores the wait and a dead chat's flag: the endpoint has already checked that the chat may be
+    transferred, and transfer knowledge is all a dead chat has left."""
     now = local_time()
-    result = await db.execute(
-        update(DfEngineChatSessions)
-        .where(
-            DfEngineChatSessions.id == session_id,  # type: ignore
-            or_(
-                DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
-                DfEngineChatSessions.compacting_started_at.is_(None),  # type: ignore
-                DfEngineChatSessions.compacting_started_at < now - timedelta(seconds=COMPACT_LEASE_SECONDS),  # type: ignore
-            ),
+    conditions = [
+        DfEngineChatSessions.id == session_id,  # type: ignore
+        DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
+    ]
+    if not transfer:
+        conditions.append(DfEngineChatSessions.is_dead.is_(False))  # type: ignore
+        conditions.append(
             or_(
                 DfEngineChatSessions.compact_next_attempt_at.is_(None),  # type: ignore
                 DfEngineChatSessions.compact_next_attempt_at <= now,  # type: ignore
-            ),
+            )
         )
-        .values(is_compacting=True, compacting_started_at=now)
+    result = await db.execute(
+        update(DfEngineChatSessions).where(*conditions).values(is_compacting=True, compacting_started_at=now)
     )
     await db.commit()
-    return result.rowcount == 1  # type: ignore
+    return now if result.rowcount == 1 else None  # type: ignore
 
 
-async def release_compacting(db: AsyncSession, session_id: int, ok: Optional[bool] = None) -> None:
-    """Gives the chat back. `ok` True: the summary was written, the failure streak ends. `ok` False: it failed, so the
-    chat is left alone for a growing delay. None: nothing was compacted (not time yet), the streak stays as it is."""
-    values: dict[str, Any] = {"is_compacting": False, "compacting_started_at": None}
-    if ok:
-        values |= {"compact_fail_count": 0, "compact_next_attempt_at": None}
-    elif ok is False:
-        # Only the run that holds the chat writes the counter, so reading it first is safe
-        fail_count = (
-            await db.execute(
-                select(DfEngineChatSessions.compact_fail_count).where(DfEngineChatSessions.id == session_id)  # type: ignore
+async def release_compacting(
+    db: AsyncSession, session_id: int, ok: Optional[bool] = None, started_at: Optional[datetime] = None
+) -> bool:
+    """Gives the chat back; returns True when this failure used up the last retry (the count went from 2 to 3).
+
+    `ok` False: the run failed (a provider error, a failed chunk, or a model call that hit the caller's timeout). The
+    count goes up by one (3 at most) and the next attempt is `started_at` plus that many hours; `compacting_started_at`
+    is kept, so a chat with failures always has both columns filled. A failure of a chat that already had 3 failures in
+    a row was its last retry: the chat is marked `is_dead` (for good, nothing clears it) and the count stays 3. Anything else (a success, or nothing to compact): the flag is released and
+    the start time is cleared only when there are no failures. A successful chunk has already reset the count, in the
+    same commit as its summary (`compact_rows`). `started_at` is the value `claim_compacting` returned."""
+    if ok is not False:
+        await db.execute(
+            update(DfEngineChatSessions)
+            .where(DfEngineChatSessions.id == session_id)  # type: ignore
+            .values(
+                is_compacting=False,
+                compacting_started_at=case(
+                    (DfEngineChatSessions.compact_fail_count == 0, None),  # type: ignore
+                    else_=DfEngineChatSessions.compacting_started_at,
+                ),
             )
-        ).scalar_one() + 1
-        delay = next_attempt_delay(fail_count)
-        values |= {"compact_fail_count": fail_count, "compact_next_attempt_at": local_time() + timedelta(seconds=delay)}
-        logging.warning(
-            "compacting failed session_id=%s failures_in_a_row=%s next_try_in=%ss", session_id, fail_count, delay
         )
-    await db.execute(update(DfEngineChatSessions).where(DfEngineChatSessions.id == session_id).values(**values))  # type: ignore
+        await db.commit()
+        return False
+
+    # Only the run that holds the chat writes the counter, so reading it first is safe
+    old_count = (
+        await db.execute(select(DfEngineChatSessions.compact_fail_count).where(DfEngineChatSessions.id == session_id))  # type: ignore
+    ).scalar_one()
+    fail_count = min(old_count + 1, COMPACT_MAX_FAILS)
+    started_at = started_at or local_time()
+    retry_at = next_attempt_at(started_at, fail_count)
+    is_dead = old_count >= COMPACT_MAX_FAILS
+    await db.execute(
+        update(DfEngineChatSessions)
+        .where(DfEngineChatSessions.id == session_id)  # type: ignore
+        .values(
+            is_compacting=False,
+            compacting_started_at=started_at,
+            compact_fail_count=fail_count,
+            compact_next_attempt_at=retry_at,
+            **({"is_dead": True} if is_dead else {}),
+        )
+    )
     await db.commit()
+    logging.warning(
+        "compacting failed session_id=%s failures_in_a_row=%s next_try_at=%s is_dead=%s",
+        session_id,
+        fail_count,
+        retry_at,
+        is_dead,
+    )
+    return old_count == COMPACT_MAX_FAILS - 1
+
+
+@asynccontextmanager
+async def compacting_heartbeat(session_id: int) -> AsyncGenerator[None, None]:
+    """Proves a compaction is alive: while it runs, a Redis key lives for `COMPACT_HEARTBEAT_TTL_SECONDS` and is
+    refreshed every `COMPACT_HEARTBEAT_INTERVAL_SECONDS`. The compact reaper frees `is_compacting` for a chat whose key
+    is gone. A Redis error is only logged: the run itself must not depend on it."""
+    key = COMPACT_HEARTBEAT_KEY.format(session_id=session_id)
+
+    async def beat() -> None:
+        while True:
+            try:
+                await redis_client().set(key, "1", ex=COMPACT_HEARTBEAT_TTL_SECONDS)
+            except Exception:
+                logging.exception("compacting heartbeat failed session_id=%s", session_id)
+            await asyncio.sleep(COMPACT_HEARTBEAT_INTERVAL_SECONDS)
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await redis_client().delete(key)
+        except Exception:
+            logging.exception("compacting heartbeat cleanup failed session_id=%s", session_id)
 
 
 @dataclass
@@ -239,7 +310,12 @@ async def compact_rows(
     await db.execute(
         update(DfEngineChatSessions)
         .where(DfEngineChatSessions.id == payload["session_id"])  # type: ignore
-        .values(total_cost=DfEngineChatSessions.total_cost + compact.cost, latest_counted_row=compact.latest_row_id)
+        .values(
+            total_cost=DfEngineChatSessions.total_cost + compact.cost,
+            latest_counted_row=compact.latest_row_id,
+            compact_fail_count=0,  # a summary was written: the failure streak ends, in the same commit
+            compact_next_attempt_at=None,
+        )
     )
     await db.commit()
     return new_summary

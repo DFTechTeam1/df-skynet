@@ -1,4 +1,4 @@
-SAFETY_MARGIN_PRECENTAGE = 0.2
+SAFETY_MARGIN_PRECENTAGE = 0.7
 """
 Value should be 0 to 1, this variable will be used as deduction for model capabilities,
 e.g.: Model have max_input 100, when safety margin is 25% then it will deducted (100 - 25) 25, resulting max_input 75
@@ -14,14 +14,20 @@ COMPACT_CONSUMER_PREFETCH = 3
 COMPACT_PRE = "PRE"
 COMPACT_POST = "POST"
 COMPACT_TRANSFER = "XFER"
-COMPACT_LEASE_SECONDS = 600
-"""A compaction holds the chat for at most this long. A worker that died mid-run leaves `is_compacting` set;
-after the lease the next run takes over. Each model call is capped at 120s, so this covers a chunked run of ~4 calls."""
-COMPACT_BACKOFF_BASE_SECONDS = 30
-COMPACT_BACKOFF_MAX_SECONDS = 900
-"""After the n-th failed compaction in a row the chat is not compacted again for min(base * 2^n, max) seconds."""
-COMPACT_PRE_TIMEOUT_SECONDS = 20
-"""PRE compaction runs before the answer; past this the answer goes ahead without it. POST has no limit."""
+COMPACT_MAX_FAILS = 3
+COMPACT_RETRY_HOURS_PER_FAIL = 1
+"""A failed compaction waits `COMPACT_RETRY_HOURS_PER_FAIL` hours per failure in a row, counted from the start of the
+failed run: 1h after the first, 2h after the second, 3h after the third. At `COMPACT_MAX_FAILS` the chat is locked for
+that last window: no messages. When the window is over the next message retries once; if that last retry fails the chat
+is marked `is_dead` (for good): only transfer knowledge or a new session are left. Any successful chunk resets the
+count to 0, but never `is_dead`."""
+COMPACT_HEARTBEAT_KEY = "chat:compacting:{session_id}"
+COMPACT_HEARTBEAT_TTL_SECONDS = 30
+COMPACT_HEARTBEAT_INTERVAL_SECONDS = 10
+COMPACT_REAPER_GRACE_SECONDS = 30
+"""A running compaction refreshes its Redis key every INTERVAL seconds (the key lives TTL seconds). The compact reaper
+frees `is_compacting` for a chat whose key is gone, but only once the run is older than GRACE seconds, so a run that
+has not set its key yet is left alone."""
 CHAT_REAPER_MIN_AGE_MINUTES = 10
 CHAT_REAPER_MAX_AGE_HOURS = 24
 CHAT_REAPER_BATCH = 200

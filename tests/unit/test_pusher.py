@@ -99,3 +99,26 @@ def test_chat_insertion_swallows_errors(monkeypatch):
 
     monkeypatch.setattr(pusher, "get_pusher", boom)
     pusher.send_chat_insertion("failed", "sess-uid")  # must not raise
+
+
+def test_new_session_goes_out_on_the_channel_of_the_chat_the_user_is_looking_at(monkeypatch):
+    calls = _stub(monkeypatch)
+    pusher.send_new_session("old-uid", "new-uid")
+    assert calls == [("chat-sessions-old-uid", "new-session", {"uid": "new-uid"})]
+    validate_channel(calls[0][0])
+
+
+def test_a_failed_transfer_goes_out_on_the_users_own_channel_with_the_reason(monkeypatch):
+    calls = _stub(monkeypatch)
+    pusher.send_new_session_error(68, "Please try again")
+    assert calls == [("chat-assistant-68", "new-session", {"error": "Please try again"})]
+    validate_channel(calls[0][0])
+
+
+def test_the_new_session_events_swallow_errors(monkeypatch):
+    def boom():
+        raise RuntimeError("pusher down")
+
+    monkeypatch.setattr(pusher, "get_pusher", boom)
+    pusher.send_new_session("old-uid", "new-uid")  # must not raise
+    pusher.send_new_session_error(68, "x")  # must not raise

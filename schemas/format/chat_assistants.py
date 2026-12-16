@@ -36,18 +36,24 @@ class ChatSession(TimezoneMeta):
     topic: str = Field(...)
     action: ChatSessionAction = Field(default_factory=ChatSessionAction)
     is_compacting: bool = Field(False)
+    is_dead: bool = Field(False)
 
     # Excluded key
     favourited_at: Optional[str] = Field(default=None, exclude=True)
 
     @classmethod
     def format(cls, result: dict[str, Any], settings: ChatAssistantSettings = ChatAssistantSettings()):
-        session = super().format(result)
-        attachments_full = result.get("total_unique_attachments", 0) >= settings.max_unique_attachments
-        session.action.can_send_attachment = not attachments_full
-        session.action.can_transfer_knowledge = (
-            attachments_full or result.get("total_messages", 0) >= settings.max_chat_messages
+        session = super().format(
+            {**result, "is_compacting": bool(result.get("is_compacting")), "is_dead": bool(result.get("is_dead"))}
         )
+        attachments_full = result.get("total_unique_attachments", 0) >= settings.max_unique_attachments
+        # A dead chat takes no message, so no file either; a full attachment limit only blocks uploads, the user can
+        # keep chatting
+        session.action.can_send_attachment = not attachments_full and not session.is_dead
+        # Transfer needs a chat that cannot go on (full or dead) and is not being compacted: the transfer endpoint's rule
+        session.action.can_transfer_knowledge = (
+            result.get("total_messages", 0) >= settings.max_chat_messages or session.is_dead
+        ) and not session.is_compacting
         session.action.can_set_archieve = result.get("archieved_at") is None
         return session
 

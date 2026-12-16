@@ -13,9 +13,19 @@ caller = APICaller(base_url=OPENROUTER_BASE_URL, timeout=120)
 
 
 def provider_error_message(body: Any) -> Optional[str]:
-    raw = ((body.get("error") or {}).get("metadata") or {}).get("raw") if isinstance(body, dict) else None
-    message = ((raw or {}).get("error") or {}).get("message") if isinstance(raw, dict) else None
-    return message if isinstance(message, str) and message.strip() else None
+    """The error text as the provider wrote it: the upstream provider's (`metadata.raw`), else OpenRouter's own
+    (e.g. the 402 credits one). None when the body carries no usable text."""
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return None
+    raw = (error.get("metadata") or {}).get("raw")
+    for message in (
+        ((raw or {}).get("error") or {}).get("message") if isinstance(raw, dict) else None,
+        error.get("message"),
+    ):
+        if isinstance(message, str) and message.strip():
+            return message
+    return None
 
 
 def max_token_model(context_length: int, max_completion_tokens: int) -> int:

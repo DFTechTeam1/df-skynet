@@ -59,3 +59,6 @@ PUSHER_APP_CLUSTER = os.getenv("PUSHER_APP_CLUSTER", "")
 ALGOLIA_APP_ID = os.getenv("ALGOLIA_APP_ID", "")
 ALGOLIA_SEARCH_API_KEY = os.getenv("ALGOLIA_SEARCH_API_KEY", "")
 ALGOLIA_WRITE_API_KEY = os.getenv("ALGOLIA_WRITE_API_KEY", "")
+TARGET_CHAT_ASSISTANT_EMAILS = [
+    e.strip() for e in os.getenv("TARGET_CHAT_ASSISTANT_EMAILS", "").split(",") if e.strip()
+]

@@ -2,31 +2,55 @@ import asyncio
 from typing import Any, Optional
 from log import logging
 from services.mysql import make_session
-from services.rmq.handlers.chunk_compact import run_chunks
-from services.rmq.handlers.compact_bubble import claim_compacting, plan_compact, release_compacting, run_compact
+from services.rmq.handlers.chunk_compact import run_plan
+from sqlalchemy import select
+from services.mysql.model import DfEngineChatSessions, Projects
+from services.rmq.handlers.compact_bubble import claim_compacting, plan_compact, release_compacting
+from services.rmq.handlers.transfer_knowledge import compact_transfer
+from services.slack_message import notify_compaction_locked
 from services.rmq.publisher import publish_message
 from apps.secret import DB_ASYNC_URL
 from static.variables.chat_assistant import (
     CHAT_QUEUE_NAME,
     COMPACT_POST,
     COMPACT_PRE,
-    COMPACT_PRE_TIMEOUT_SECONDS,
     COMPACT_QUEUE_NAME,
+    COMPACT_TRANSFER,
 )
 
 
+async def alert_locked(db, payload: dict[str, Any]) -> None:
+    """Tells Slack that this chat just used up its retries. Best effort: a lookup or Slack error is only logged."""
+    try:
+        project_name = (
+            await db.execute(
+                select(Projects.name)
+                .join(DfEngineChatSessions, DfEngineChatSessions.project_id == Projects.id)  # type: ignore
+                .where(DfEngineChatSessions.id == payload["session_id"])  # type: ignore
+            )
+        ).scalar_one_or_none() or "-"
+        await asyncio.to_thread(notify_compaction_locked, payload["session_uid"], project_name, payload["user_id"])
+    except Exception:
+        logging.exception("compaction lock alert failed session_id=%s", payload["session_id"])
+
+
 async def compact_if_needed(payload: dict[str, Any], up_to_row_id: int, compact_type: str) -> None:
-    """Compacts the chat up to `up_to_row_id` when it is time to. Never raises: a failed compaction backs the chat off
-    (the next runs skip until `compact_next_attempt_at`), and the chat is answered either way.
+    """Compacts the chat up to `up_to_row_id` when it is time to. Never raises: a failed compaction (a provider error, a
+    failed chunk, or a model call that hits the caller's own timeout) backs the chat off by the hour, and the chat is
+    answered either way.
 
     A chat is compacted by one run at a time. The chat is claimed first and planned after, so a run that waited on
-    another one never plans from a summary that is already out of date. When the chat is taken or backing off, this
-    run skips: the chat call sends the latest summary plus every row after it, so nothing is lost, and a later run
-    folds them in. PRE runs before the answer, so it gets a time limit; POST does not."""
+    another one never plans from a summary that is already out of date. When the chat is taken or waiting out a failed
+    compaction, this run skips: the chat call sends the latest summary plus every row after it, so nothing is lost, and
+    a later run folds them in. PRE, POST and transfer run the same way: no time limit of their own, each model call
+    stops at the caller's timeout."""
     try:
         async with make_session(DB_ASYNC_URL)() as db:
-            if not await claim_compacting(db, payload["session_id"]):
-                logging.info("compacting skipped, chat busy or backing off session_id=%s", payload["session_id"])
+            started_at = await claim_compacting(db, payload["session_id"])
+            if started_at is None:
+                logging.info(
+                    "compacting skipped, chat busy or waiting out a failure session_id=%s", payload["session_id"]
+                )
                 return
             ok: Optional[bool] = False  # whatever raises below counts as a failed run
             try:
@@ -34,18 +58,19 @@ async def compact_if_needed(payload: dict[str, Any], up_to_row_id: int, compact_
                 if plan is None:
                     ok = None  # nothing to compact yet: neither a success nor a failure
                     return
-                # More than one chunk means the chat lagged behind (an earlier compaction failed)
-                run = run_chunks if len(plan.chunks) > 1 else run_compact
-                limit = COMPACT_PRE_TIMEOUT_SECONDS if compact_type == COMPACT_PRE else None
-                ok = await asyncio.wait_for(run(db, payload, plan, compact_type), limit)
+                ok = await run_plan(db, payload, plan, compact_type)
             finally:
-                await release_compacting(db, payload["session_id"], ok)
+                if await release_compacting(db, payload["session_id"], ok, started_at):
+                    await alert_locked(db, payload)
     except Exception:
         logging.exception("compacting skipped session_id=%s type=%s", payload["session_id"], compact_type)
 
 
 async def handle_compact(payload: dict[str, Any]) -> None:
     compact_type = payload["compact_type"]
+    if compact_type == COMPACT_TRANSFER:
+        await compact_transfer(payload)
+        return
     if compact_type == COMPACT_PRE:
         await compact_if_needed(payload, payload["chat_id"] - 1, COMPACT_PRE)
         chat_payload = {key: value for key, value in payload.items() if key != "compact_type"}
