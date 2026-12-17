@@ -1,7 +1,17 @@
 from typing import Any, Optional
-from error import DataValidationError
-from services.mysql.model import EntertainmentTaskSongs, ProjectSongLists, Projects, ProjectTasks
+from error import DataNotFoundError, DataValidationError
+from services.dto.asynced.admin_settings import PROJECT_SETTING_LIMIT_FIELDS, SETTING_CODE
+from services.mysql.model import (
+    DfEngineProjectSettings,
+    DfEngineSettings,
+    EntertainmentTaskSongs,
+    ProjectSongLists,
+    Projects,
+    ProjectTasks,
+)
+from services.repository.admin_settings import AdminSettingRepository
 from services.repository.base import BaseRepository
+from services.repository.project_settings import ProjectSettingRepository
 
 
 class ProjectRepository(BaseRepository):
@@ -174,3 +184,39 @@ class ProjectRepository(BaseRepository):
         if task_id:
             return {"type": "entertainment", "id": task_id}
         raise DataValidationError(message="project_task_not_found")
+
+    async def ceiling(self, project_id: int) -> dict[str, Any]:
+        """Get the limits (token usage, prompt sizes, ...) a project must follow.
+
+        Uses the project's own settings if it has them, otherwise the admin limits of its project class.
+
+        Returns:
+            `{field: value}` for every field in `PROJECT_SETTING_LIMIT_FIELDS`.
+
+        Raises:
+            DataValidationError: `project_class_not_assigned` / `global_project_setting_not_configured`.
+            DataNotFoundError: `project_class_limitation_not_found` when the class has no limits.
+        """
+        own = await ProjectSettingRepository(self.db).get_project_setting(
+            filters=(DfEngineProjectSettings.project_id == project_id,),
+            columns=tuple(getattr(DfEngineProjectSettings, field) for field in PROJECT_SETTING_LIMIT_FIELDS),
+            raise_if_null=False,
+        )
+        if own:
+            return own
+
+        class_id = await self.get_project(filters=(Projects.id == project_id,), columns=(Projects.project_class_id,))
+        if class_id is None:
+            raise DataValidationError(message="project_class_not_assigned")
+
+        setting = await AdminSettingRepository(self.db).get_setting(
+            filters=(DfEngineSettings.code == SETTING_CODE, DfEngineSettings.key == "project_class_limitations"),  # type: ignore
+            raise_if_null=False,
+        )
+        if not setting or not setting["value"]:
+            raise DataValidationError(message="global_project_setting_not_configured")
+
+        limits = next((item for item in setting["value"] if item.get("id") == class_id), None)
+        if not limits:
+            raise DataNotFoundError(message="project_class_limitation_not_found")
+        return {field: limits.get(field) for field in PROJECT_SETTING_LIMIT_FIELDS}

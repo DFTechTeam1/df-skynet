@@ -1,4 +1,5 @@
 from typing import Any, Optional
+from sqlalchemy import func
 from services.mysql.model import DfEngineGenerations
 from services.repository.base import BaseRepository
 
@@ -31,4 +32,14 @@ class GenerationRepository(BaseRepository):
             limit,
             group_by,
             having,
+        )
+
+    async def get_generation_spent(self, project_id: int) -> float:
+        return float(
+            await self.get_generation(
+                columns=(func.round(func.coalesce(func.sum(DfEngineGenerations.cost), 0), 2),),
+                filters=(DfEngineGenerations.project_id == project_id,),
+                raise_if_null=False,
+            )
+            or 0
         )

@@ -1,5 +1,6 @@
 from typing import Any, Optional
-from services.mysql.model import DfEngineChatSessions
+from sqlalchemy import func
+from services.mysql.model import DfEngineChatAssistants, DfEngineChatSessions
 from services.repository.base import BaseRepository
 
 
@@ -36,3 +37,17 @@ class ChatSessionRepository(BaseRepository):
             order_by,
             offset,
         )
+
+    async def get_session_spent(self, project_id: int) -> float:
+        # project_id is selected so the query starts FROM chat sessions, not from the assistants being summed.
+        row = await self.get_chat_session(
+            columns=(
+                DfEngineChatSessions.project_id,
+                func.round(func.coalesce(func.sum(DfEngineChatAssistants.cost), 0), 2).label("spent"),
+            ),
+            filters=(DfEngineChatSessions.project_id == project_id,),
+            joins=((DfEngineChatAssistants, DfEngineChatAssistants.session_id == DfEngineChatSessions.id, True),),
+            group_by=(DfEngineChatSessions.project_id,),
+            raise_if_null=False,
+        )
+        return float(row["spent"]) if row else 0.0

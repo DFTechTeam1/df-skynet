@@ -9,6 +9,8 @@ class ElementsMessage:
             "element_updated": "Element successfully updated.",
             "element_deleted": "Element successfully deleted.",
             "element_action_not_permitted": "You don't have permission to modify this element.",
+            "element_not_owner": "You can only generate elements that you created.",
+            "element_project_not_ongoing": "The main element can only be generated while its project is ongoing.",
             "element_uploaded": "Images successfully uploaded.",
             "element_upload_no_files": "Please attach at least one image.",
             "element_upload_image_only": "Only JPG, JPEG or PNG images can be uploaded.",

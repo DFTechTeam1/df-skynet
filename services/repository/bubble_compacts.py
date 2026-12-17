@@ -60,3 +60,14 @@ class BubbleCompactRepository(BaseRepository):
             raise_if_null=False,
         )
         return total or 0
+
+    async def get_compacting_spent(self, project_id: int) -> float:
+        return float(
+            await self.get_bubble_compact(
+                columns=(func.round(func.coalesce(func.sum(DfEngineBubbleCompacts.cost), 0), 2),),
+                joins=((DfEngineChatSessions, DfEngineChatSessions.id == DfEngineBubbleCompacts.session_id),),
+                filters=(DfEngineChatSessions.project_id == project_id,),  # type: ignore
+                raise_if_null=False,
+            )
+            or 0
+        )

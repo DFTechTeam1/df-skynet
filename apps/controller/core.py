@@ -4,6 +4,7 @@ from fastapi import Depends
 from apps.controller import Controller, ApiController
 from apps.dependency.rate_limitter import rate_limit
 from apps.dependency.auth import get_user
+from log import logging
 from services.mysql import get_db
 from services.redis import CacheKeys, get_redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,6 +95,19 @@ class CoreDependencies(ApiController):
     @cached_property
     def currency_repo(self) -> CurrencyRepository:
         return CurrencyRepository(self.db)
+
+    async def get_project_spent(self, project_id: int) -> float:
+        """Total a project has spent across chat, generations, guardrails and compacting, rounded to 2 decimals."""
+        session = await self.chat_session_repo.get_session_spent(project_id)
+        generation = await self.generation_repo.get_generation_spent(project_id)
+        guardrail = await self.guardrail_validation_repo.get_guardrail_spent(project_id)
+        compact = await self.bubble_compact_repo.get_compacting_spent(project_id)
+        total = round(session + generation + guardrail + compact, 2)
+        logging.info(
+            f"[project-spent] project_id={project_id} session={session:.2f} generation={generation:.2f} "
+            f"guardrail={guardrail:.2f} compact={compact:.2f} total={total:.2f}"
+        )
+        return total
 
 
 class PlainDependencies(Controller):

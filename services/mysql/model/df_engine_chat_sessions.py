@@ -36,5 +36,5 @@ class DfEngineChatSessions(SQLModel, table=True):
     compact_next_attempt_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))
 
     chat_assistants: list["DfEngineChatAssistants"] = Relationship(  # type: ignore
-        sa_relationship_kwargs={"order_by": "DfEngineChatAssistants.id"}
+        sa_relationship_kwargs={"order_by": "DfEngineChatAssistants.id"}, back_populates="chat_sessions"
     )

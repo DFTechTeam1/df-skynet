@@ -1,5 +1,11 @@
 from typing import Any, Optional
-from services.mysql.model import DfEngineGuardrailValidations
+from sqlalchemy import and_, func, or_
+from services.mysql.model import (
+    DfEngineChatAssistants,
+    DfEngineChatSessions,
+    DfEngineGenerations,
+    DfEngineGuardrailValidations,
+)
 from services.repository.base import BaseRepository
 
 
@@ -35,4 +41,35 @@ class GuardrailValidationRepository(BaseRepository):
             having,
             order_by,
             offset,
+        )
+
+    async def get_guardrail_spent(self, project_id: int) -> float:
+        return float(
+            await self.get_guardrail_validation(
+                columns=(func.round(func.coalesce(func.sum(DfEngineGuardrailValidations.cost), 0), 2),),
+                joins=(
+                    (
+                        DfEngineChatAssistants,
+                        and_(
+                            DfEngineChatAssistants.id == DfEngineGuardrailValidations.sourceable_id,  # type: ignore
+                            DfEngineGuardrailValidations.sourceable_type == DfEngineChatAssistants.__name__,  # type: ignore
+                        ),
+                        True,
+                    ),
+                    (DfEngineChatSessions, DfEngineChatSessions.id == DfEngineChatAssistants.session_id, True),
+                    (
+                        DfEngineGenerations,
+                        and_(
+                            DfEngineGenerations.id == DfEngineGuardrailValidations.sourceable_id,  # type: ignore
+                            DfEngineGuardrailValidations.sourceable_type == DfEngineGenerations.__name__,  # type: ignore
+                        ),
+                        True,
+                    ),
+                ),
+                filters=(
+                    or_(DfEngineChatSessions.project_id == project_id, DfEngineGenerations.project_id == project_id),
+                ),  # type: ignore
+                raise_if_null=False,
+            )
+            or 0
         )

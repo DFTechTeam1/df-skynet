@@ -1,5 +1,3 @@
-"""Status codes shared by many endpoints. Defined next to their models; import them from here."""
-
 from services.mysql.model.entertainment_task_songs import (
     SONG_STATUS_ACTIVE,
     SONG_STATUS_COMPLETED,

@@ -26,10 +26,12 @@ from services.mysql.model import (
     ProjectTasks,
     Users,
 )
-from statics.statuses import (
+from static.variables.statuses import (
     PROJECT_STATUS_ONGOING,
     SONG_STATUS_COMPLETED,
+    SONG_STATUS_ON_PROGRESS,
     TASK_STATUS_COMPLETED,
+    TASK_STATUS_ONGOING,
 )
 from utils import local_time
 
@@ -469,6 +471,83 @@ class ElementsController(CoreDependencies):
         except Exception:
             logging.error(
                 f"[delete-element] user={self.user['user_id']} element_uid={element_uid} unexpected error\n{traceback.format_exc()}"
+            )
+            raise ServiceError()
+        return response
+
+    @controller.post(
+        "/elements/{element_uid}",
+        summary="Generate main element",
+        status_code=status.HTTP_200_OK,
+        tags=["Elements"],
+        response_model=Response,
+    )
+    async def elements_with_element_uid_to_generate_main_element(
+        self,
+        element_uid: UUID = Path(..., description="Element UID.", examples=["8d96ff4e-5c35-4329-bd5d-827e2c68599d"]),
+    ) -> Response:
+        response = Response()
+        try:
+            element = await self.element_repo.get_element(
+                columns=(
+                    DfEngineElements.project_id,
+                    DfEngineElements.created_by,
+                    DfEngineElements.task_id,
+                    DfEngineElements.song_id,
+                    Projects.status.label("project_status"),  # type: ignore
+                    ProjectTasks.status.label("task_status"),  # type: ignore
+                    EntertainmentTaskSongs.status.label("song_status"),  # type: ignore
+                ),
+                joins=(
+                    (Projects, Projects.id == DfEngineElements.project_id),
+                    (ProjectTasks, ProjectTasks.id == DfEngineElements.task_id, True),
+                    (
+                        EntertainmentTaskSongs,
+                        EntertainmentTaskSongs.project_song_list_id == DfEngineElements.song_id,
+                        True,
+                    ),
+                ),
+                filters=(DfEngineElements.uid == str(element_uid),),
+            )
+
+            if not self.user["is_overrider"] and element["created_by"] != int(self.user["user_id"]):
+                raise DataValidationError(message="element_not_owner")
+
+            if element["project_status"] != PROJECT_STATUS_ONGOING:
+                raise DataValidationError(message="element_project_not_ongoing")
+
+            if element["task_id"] is not None:
+                if element["task_status"] == TASK_STATUS_COMPLETED:
+                    raise DataValidationError(message="project_task_already_completed")
+                if element["task_status"] != TASK_STATUS_ONGOING:
+                    raise DataValidationError(message="project_task_not_ongoing")
+            else:
+                if element["song_status"] == SONG_STATUS_COMPLETED:
+                    raise DataValidationError(message="song_task_already_completed")
+                if element["song_status"] != SONG_STATUS_ON_PROGRESS:
+                    raise DataValidationError(message="song_task_not_ongoing")
+
+            project_id = element["project_id"]
+            project_ceiling = await self.project_repo.ceiling(project_id)
+            project_spent = await self.get_project_spent(project_id)
+
+            threshold = project_ceiling["token_limit_threshold"]
+            cost_limit = project_ceiling["token_usage_limit"] * (1.0 if threshold is None else threshold)
+            if project_spent >= cost_limit:
+                raise DataValidationError(
+                    message="project_cost_limit_exceeded",
+                    context={
+                        "action": "generate element",
+                        "spent": f"${project_spent:.2f}",
+                        "limit": f"${cost_limit:.2f}",
+                    },
+                )
+
+        except BaseError as e:
+            raise
+        except Exception:
+            logging.error(
+                f"[generate-main-element] user={self.user['user_id']} element_uid={element_uid} unexpected error\n{traceback.format_exc()}"
             )
             raise ServiceError()
         return response

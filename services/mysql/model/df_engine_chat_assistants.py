@@ -60,6 +60,7 @@ class DfEngineChatAssistants(SQLModel, table=True):
         default=Decimal("0"), sa_column=Column(DECIMAL(12, 6), nullable=False, server_default="0")
     )
 
+    chat_sessions: Optional["DfEngineChatSessions"] = Relationship(back_populates="chat_assistants")  # type: ignore
     created_by_user: Optional["Users"] = Relationship()  # type: ignore
     chat_references: list["DfEngineChatReferences"] = Relationship()  # type: ignore
     model_option: Optional["DfEngineModelOptions"] = Relationship(back_populates="chat_assistants")  # type: ignore
