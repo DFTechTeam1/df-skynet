@@ -12,22 +12,23 @@ from utils import local_time
 
 async def run() -> None:
     now = local_time()
+    year, month = now.year, now.month
     async with make_session(DB_ASYNC_URL)() as db:
         service = ChatReportService(db)
-        data = await service.collect(now.year, now.month)
+        data = await service.collect(year, month)
         mail = await service.mail_settings()
     await engine(DB_ASYNC_URL).dispose()  # close the pool before the loop ends
     if not data["sessions"]:
-        logging.info(f"chat report {now.year}-{now.month:02d}: no data, nothing sent")
+        logging.info(f"chat report {year}-{month:02d}: no data, nothing sent")
     elif not (mail and TARGET_CHAT_ASSISTANT_EMAILS):
         logging.error("chat report not sent: mail settings or TARGET_CHAT_ASSISTANT_EMAILS missing")
     else:
         send_report_email(
-            now.year,
-            now.month,
+            year,
+            month,
             TARGET_CHAT_ASSISTANT_EMAILS,
             mail,
-            *build_report(now.year, now.month, data),
+            *build_report(year, month, data),
         )
 
 

@@ -8,7 +8,7 @@ CHAT_QUEUE_NAME = "chat_assistant_queue"
 """Chat answers, resends and the prompt guardrail. Served by the `chat` consumer."""
 COMPACT_QUEUE_NAME = "chat_compact_queue"
 """Compaction (PRE before the answer, POST after it). Served by the `compact` consumer."""
-CHAT_CONSUMER_PREFETCH = 5
+CHAT_CONSUMER_PREFETCH = 7
 COMPACT_CONSUMER_PREFETCH = 3
 """How many messages each consumer works on at the same time."""
 COMPACT_PRE = "PRE"
