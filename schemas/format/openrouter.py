@@ -77,10 +77,10 @@ class StructuredResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     @classmethod
-    def response_format(cls, name: str) -> dict:
+    def response_format(cls) -> dict[str, Any]:
         return {
             "type": "json_schema",
-            "json_schema": {"name": name, "strict": True, "schema": cls.model_json_schema()},
+            "json_schema": {"name": "llm_reply", "strict": True, "schema": cls.model_json_schema()},
         }
 
 
@@ -93,6 +93,15 @@ class PromptGuardrailResponse(StructuredResponse):
     storyboard_generation: bool = Field(default=True)
     chat_assistant: bool = Field(default=True)
     element_generation: bool = Field(default=True)
+
+    def rejection_key(self) -> Optional[str]:
+        if self.prompt_injection:
+            return "guardrail_prompt_injection"
+        if self.nfsw:
+            return "guardrail_nsfw"
+        if not self.chat_assistant:
+            return "guardrail_chat_assistant"
+        return None
 
 
 class ChatAssistantResponse(StructuredResponse):
@@ -183,5 +192,15 @@ class TransferKnowledgeResponse(StructuredResponse):
             "generation prompt, and what is still open. Mention an image only by its <refer to {uid}> tag, using the uid "
             "exactly as given. Never invent facts and do not copy long passages. When a summary so far is given, return "
             "it updated with the new part of the chat, not just the new part. Plain text only: no emojis, icons or decorative symbols."
+        ),
+    )
+
+    estimated_full_history_cost: float = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Rough estimate, in USD, of the input cost of the next chat request if it carried the whole chat as it is "
+            "(every message from the start, no summary), at the input price given in the instructions. A plain number, "
+            "not text. 0 only when there is nothing to send."
         ),
     )

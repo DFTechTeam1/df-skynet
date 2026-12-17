@@ -1,20 +1,21 @@
 from typing import Any, Literal
 from sqlalchemy import or_, update
 from log import logging
-from services import video_thumbnail
+from services import thumbnail
 from services.celery_app import celery_app
 from services.mysql import get_sync_db
 from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineUploadFiles
 from services.redis import CacheKeys, delete_pattern_sync, invalidate_project_files_sync, sync_client
 from services.tasks.base import retry_countdown
 from services.tasks.search_sync import search_upsert
+from utils import local_time
 
 ThumbnailKind = Literal["generation", "upload"]
 
 
 @celery_app.task(
     bind=True,
-    name="df_engine.video_thumbnail",
+    name="df_engine.thumbnail",
     retry_backoff=True,
     retry_backoff_max=60,
     retry_jitter=True,
@@ -22,7 +23,7 @@ ThumbnailKind = Literal["generation", "upload"]
     soft_time_limit=90,
     time_limit=120,
 )
-def generate_video_thumbnail(self, kind: ThumbnailKind, uid: str) -> dict[str, Any]:
+def generate_thumbnail(self, kind: ThumbnailKind, uid: str) -> dict[str, Any]:
     """Create the thumbnail of one video (`generation` -> results row, `upload` -> upload file row) and drop every
     cache that already holds the row without it. Safe to repeat."""
     model: Any = DfEngineGenerationResults if kind == "generation" else DfEngineUploadFiles
@@ -32,20 +33,30 @@ def generate_video_thumbnail(self, kind: ThumbnailKind, uid: str) -> dict[str, A
             return {"uid": uid, "status": "skipped"}
         path = row.path
 
-    filename = video_thumbnail.create(path, uid)  # no DB connection is held while downloading
+    filename = thumbnail.create(path, uid)  # no DB connection is held while downloading
     if filename is None:
         if self.request.retries >= self.max_retries:
-            logging.error(f"video thumbnail gave up kind={kind} uid={uid}")
+            logging.error(f"thumbnail gave up kind={kind} uid={uid}")
+            with get_sync_db() as db:  # so the backfill seeder doesn't enqueue a broken file again
+                db.execute(
+                    update(model)
+                    .where(model.uid == uid)
+                    .values(thumbnail_failed_at=local_time(), updated_at=model.updated_at)
+                )
             return {"uid": uid, "status": "failed"}
         raise self.retry(countdown=retry_countdown(self))
 
     with get_sync_db() as db:
         row = db.query(model).filter(model.uid == uid).first()
         if row is None:  # deleted while the thumbnail was being made
-            video_thumbnail.remove(filename)
+            thumbnail.remove(filename)
             return {"uid": uid, "status": "skipped"}
         # updated_at is written back as-is: a thumbnail is not an edit, and results have `onupdate`
-        db.execute(update(model).where(model.id == row.id).values(thumbnail=filename, updated_at=row.updated_at))
+        db.execute(
+            update(model)
+            .where(model.id == row.id)
+            .values(thumbnail=filename, thumbnail_failed_at=None, updated_at=row.updated_at)
+        )
         _invalidate_caches(db, kind, row)
 
     search_upsert.delay(kind, uid)  # type: ignore

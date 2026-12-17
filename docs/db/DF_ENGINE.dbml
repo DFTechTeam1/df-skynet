@@ -490,6 +490,10 @@ Table df_engine_chat_sessions {
     menu_id bigint [not null]
     project_id bigint [not null]
     created_by bigint [not null]
+    is_dead boolean [not null, default: false, note: "The last compaction retry failed (the chat already had 3 failures in a row): the chat can no longer be continued, only transfer knowledge or a new session. Set once, never cleared"]
+    compacting_started_at timestamp [default: null, note: "Start of the running compaction, or of the last failed one (kept while compact_fail_count > 0, cleared when the count is 0). No lease: is_compacting alone blocks sending and the compact reaper frees a dead worker's flag"]
+    compact_fail_count smallint [not null, default: 0, note: "Failed compactions in a row, 3 at most. Any successful chunk sets it back to 0. 3 plus a future compact_next_attempt_at = the chat is locked"]
+    compact_next_attempt_at timestamp [default: null, note: "No compaction before this moment: compacting_started_at + compact_fail_count hours. Always filled when compact_fail_count > 0. NULL = no wait"]
 }
 
 Table df_engine_elements {
@@ -546,27 +550,47 @@ Table df_engine_chat_assistants {
     total_tokens bigint [not null, default: 0]
     cached_tokens bigint [not null, default: 0]
     cost decimal(12, 6) [not null, default: 0]
-    exchange_rate decimal(20, 8) [not null, default: 0]
+    exchange_rate decimal(20, 8) [not null, default: 0, note: "Will automatically calculate with get_exchange_rate procedure func."]
     has_generation_prompt bool [not null, default: false]
     will_generate_prompt bool [not null, default: false, note: "FE pop-up trigger: asks the user whether to write the generation prompt"]
     created_by bigint [default: null, note: "The user who wrote a user row. NULL for assistant/system rows"]
     apikeyable_id bigint [default: null, note: "NULL for system/user rows"]
     apikeyable_type varchar(255) [default: null, note: "Polymorph to df_engine_api_keys or df_engine_api_key_snapshots"]
+    prompt_tokens double [not null, default: 0, note: "Will be get the information from the api completion response if role is assistant, otherwise (system, user) will automatically set as 0."]
+    estimated_completion_token double [not null, default: 0, note: "Will be calculated manual via formula / code"]
+    actual_completion_token double [not null, default: 0, note: "Will be get the information from the api completion response"]
+    accuracy_completion_token decimal(12, 6) [not null, default: 0, note: "Will calculate with formula max(0, 1 - abs(estimated_completion_token - actual_completion_token) / actual_completion_token): 1 = estimate matches the actual, 0 = big gap (or no actual)"]
+    reply_to_id bigint [default: null, unique, note: "On a reply: the user row it answers. UNIQUE so a message is answered at most once. NULL on user/system rows and old replies"]
+    answer_started_at timestamp [default: null, note: "On a user row: set right before the model call. A redelivery that finds it set and no reply knows the worker died mid-call"]
 
     indexes {
         (apikeyable_type, apikeyable_id) [name: 'idx_chat_assistants_apikeyable']
+        (role, sent_at) [name: 'ix_chat_assistants_role_sent_at']
     }
 }
 
-Table df_engine_chat_errors {
+
+Table df_engine_bubble_compacts {
     id bigint [pk, increment]
-    chat_id bigint [not null]
-    message text [not null]
+    uid char(36) [not null, unique]
+    session_id bigint [not null]
+    role varchar(255) [not null, note: "value will be always system"]
+    latest_row_id bigint [not null]
+    apikeyable_id bigint [not null, note: "The key that paid for the summary call"]
+    apikeyable_type varchar(255) [not null, note: "Polymorph to df_engine_api_keys or df_engine_api_key_snapshots"]
+    model_id bigint [not null, note: "The text model that wrote the summary"]
+    prompt_tokens double [not null, default: 0, note: "Will be get the information from the api completion response if role is assistant, otherwise (system, user) will automatically set as 0."]
+    estimated_completion_token double [not null, default: 0, note: "Will be calculated manual via formula / code"]
+    actual_completion_token double [not null, default: 0, note: "Will be get the information from the api completion response"]
+    accuracy_completion_token double [not null, default: 0, note: "Will calculate with formula max(0, 1 - abs(estimated_completion_token - actual_completion_token) / actual_completion_token): 1 = estimate matches the actual, 0 = big gap (or no actual)"]
+    cost decimal(12, 6) [not null, default: 0]
+    exchange_rate decimal(20, 8) [not null, default: 0, note: "Will automatically calculate with get_exchange_rate procedure func."]
 
     indexes {
-        chat_id [name: 'idx_chat_errors_chat_id']
+        (apikeyable_type, apikeyable_id) [name: 'idx_bubble_compacts_apikeyable']
     }
 }
+
 
 
 Table df_engine_guardrail_validations {
@@ -584,6 +608,7 @@ Table df_engine_guardrail_validations {
     status_code integer [not null, default: 200]
     total_tokens bigint [not null, default: 0]
     cached_tokens bigint [not null, default: 0]
+    completion_tokens bigint [not null, default: 0]
     cost decimal(12, 6) [not null, default: 0]
     exchange_rate decimal(20, 8) [not null, default: 0]
     created_by bigint [not null]
@@ -794,11 +819,12 @@ Ref: projects.id < df_engine_chat_sessions.project_id
 Ref: users.id < df_engine_chat_sessions.created_by
 Ref: users.id < df_engine_guardrail_validations.created_by
 Ref: df_engine_chat_assistants.id < df_engine_chat_references.chat_id
-Ref: df_engine_chat_assistants.id < df_engine_chat_errors.chat_id
 Ref: df_engine_model_options.id < df_engine_chat_assistants.model_id
 Ref: df_engine_model_options.id < df_engine_guardrail_validations.model_id
+Ref: df_engine_model_options.id < df_engine_bubble_compacts.model_id
 Ref: df_engine_attachments.id < df_engine_chat_references.attachment_id
 Ref: df_engine_chat_sessions.id < df_engine_chat_assistants.session_id
+Ref: df_engine_chat_sessions.id < df_engine_bubble_compacts.session_id
 Ref: users.id < df_engine_chat_assistants.created_by
 Ref: df_engine_menus.id< df_engine_chat_sessions.menu_id
 Ref: project_tasks.id < df_engine_elements.task_id [delete: set null]

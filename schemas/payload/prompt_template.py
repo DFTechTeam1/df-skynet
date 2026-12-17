@@ -1,6 +1,10 @@
+import re
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional
 from uuid import UUID
+
+
+PROMPT_MAX_LENGTH = 16_000
 
 
 class PromptTemplatePayload(BaseModel):
@@ -36,7 +40,6 @@ class PromptTemplatePayload(BaseModel):
     prompt: str = Field(
         ...,
         min_length=1,
-        max_length=16_000,
         description="The raw prompt text (markdown supported) that will be injected as the base prompt.",
         examples=[
             "You are a helpful onboarding assistant. Always respond in a warm, concise tone "
@@ -57,4 +60,10 @@ class PromptTemplatePayload(BaseModel):
     def references_must_be_in_prompt(self):
         if any(str(u) not in self.prompt for u in self.template_references):
             raise ValueError("prompt_template_reference_not_in_prompt")
+
+        own_text = self.prompt
+        for u in self.template_references:
+            own_text = re.sub(rf"(<refer to )?{re.escape(str(u))}>?", "", own_text)
+        if len(own_text) > PROMPT_MAX_LENGTH:
+            raise ValueError("prompt_too_long")
         return self

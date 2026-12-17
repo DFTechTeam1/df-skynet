@@ -108,7 +108,7 @@ async def call_prompt_guardrail(
     payload = {
         "model": model,
         "messages": messages,
-        "response_format": PromptGuardrailResponse.response_format("prompt_validation"),
+        "response_format": PromptGuardrailResponse.response_format(),
         "provider": {"require_parameters": True},
     }
 
@@ -168,7 +168,7 @@ async def call_chat_assistant(
     payload = {
         "model": model,
         "messages": messages,
-        "response_format": response_format or ChatAssistantResponse.response_format("chat_reply"),
+        "response_format": response_format or ChatAssistantResponse.response_format(),
         "provider": {"require_parameters": True},
     }
 

@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; padding:0; background:#eef2f7; }
+  .scroll { overflow-x:auto; max-width:100%; -webkit-overflow-scrolling:touch; }
+  @media only screen and (max-width:620px) {
+    .outer { padding:0 !important; }
+    .pad { padding-left:16px !important; padding-right:16px !important; }
+    .kpi { display:inline-block !important; width:49% !important; box-sizing:border-box !important; padding:0 3px 6px !important; }
+    .kpi div div:last-child { font-size:17px !important; }
+    .title { font-size:19px !important; }
+    .hide-sm { display:none !important; }
+    .scroll th, .scroll td { padding-left:6px !important; padding-right:6px !important; font-size:12px !important; }
+    .pad-tight { padding-left:8px !important; padding-right:8px !important; }
+  }
+</style>
+</head>
+<body style="margin:0;padding:0;background:#eef2f7;font-family:Arial,Helvetica,sans-serif;color:#0f172a">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#eef2f7;table-layout:fixed">
+<tr><td align="center" class="outer" style="padding:24px 12px">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:680px;table-layout:fixed;background:#ffffff;border-radius:8px;overflow:hidden">
+
+    <tr><td class="pad" style="background:#1e3a5f;padding:24px 28px">
+      <div style="color:#93c5fd;font-size:12px;letter-spacing:1px;text-transform:uppercase">Dfactory Visual &middot; Data Center</div>
+      <div class="title" style="color:#ffffff;font-size:22px;font-weight:bold;margin-top:6px">Chat Assistant Report</div>
+      <div style="color:#cbd5e1;font-size:13px;margin-top:4px">{{ period }}</div>
+    </td></tr>
+
+    <tr><td class="pad" style="padding:20px 28px 4px">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+        {% for line in kpis | batch(4) %}
+        <tr>
+          {% for k in line %}
+          <td class="kpi" width="25%" valign="top" style="padding:0 4px 8px">
+            <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:12px 14px">
+              <div style="font-size:11px;color:#64748b;text-transform:uppercase">{{ k.label }}</div>
+              <div style="font-size:20px;font-weight:bold;margin-top:4px">{{ k.value }}</div>
+            </div>
+          </td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </table>
+    </td></tr>
+
+    <tr><td class="pad" style="padding:16px 28px 0">
+      <div style="font-size:16px;font-weight:bold;margin-bottom:4px">Usage by project and person</div>
+      <div style="font-size:12px;color:#64748b;margin-bottom:10px">Top {{ projects|length }} projects by cost{% if other %}; the other {{ other.count }} are in the Excel file{% endif %}.</div>
+      <div class="scroll">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:13px">
+        <tr style="background:#1e3a5f;color:#ffffff">
+          <th align="left" style="padding:8px 10px">Project / person</th>
+          <th align="right" style="padding:8px 10px">Sessions</th>
+          <th align="right" class="hide-sm" style="padding:8px 10px">Messages</th>
+          <th align="right" style="padding:8px 10px">Prompts</th>
+          <th align="right" style="padding:8px 10px">Cost</th>
+        </tr>
+        {% for p in projects %}
+        <tr style="background:#e8eef6;font-weight:bold">
+          <td style="padding:8px 10px;border-bottom:1px solid #d5dde9">{{ p.name }}</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #d5dde9">{{ p.sessions }}</td>
+          <td align="right" class="hide-sm" style="padding:8px 10px;border-bottom:1px solid #d5dde9">{{ p.messages }}</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #d5dde9">{{ p.prompts }}</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #d5dde9">${{ "%.2f"|format(p.cost) }}</td>
+        </tr>
+        {% for r in p.people %}
+        <tr>
+          <td style="padding:7px 10px 7px 24px;border-bottom:1px solid #eef2f7">{{ r.person }}</td>
+          <td align="right" style="padding:7px 10px;border-bottom:1px solid #eef2f7">{{ r.sessions }}</td>
+          <td align="right" class="hide-sm" style="padding:7px 10px;border-bottom:1px solid #eef2f7">{{ r.messages }}</td>
+          <td align="right" style="padding:7px 10px;border-bottom:1px solid #eef2f7">{{ r.prompts }}</td>
+          <td align="right" style="padding:7px 10px;border-bottom:1px solid #eef2f7">${{ "%.2f"|format(r.cost) }}</td>
+        </tr>
+        {% endfor %}
+        {% endfor %}
+        {% if other %}
+        <tr style="color:#64748b">
+          <td style="padding:8px 10px;border-bottom:1px solid #eef2f7">Other projects ({{ other.count }})</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #eef2f7">{{ other.sessions }}</td>
+          <td align="right" class="hide-sm" style="padding:8px 10px;border-bottom:1px solid #eef2f7">{{ other.messages }}</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #eef2f7">{{ other.prompts }}</td>
+          <td align="right" style="padding:8px 10px;border-bottom:1px solid #eef2f7">${{ "%.2f"|format(other.cost) }}</td>
+        </tr>
+        {% endif %}
+      </table>
+      </div>
+      <div style="font-size:11px;color:#94a3b8;margin-top:6px">Prompts written: replies where the assistant wrote the final generation prompt after the user confirmed.</div>
+    </td></tr>
+
+    <tr><td class="pad" style="padding:28px 28px 0">
+      <div style="font-size:16px;font-weight:bold;margin-bottom:4px">Prompt templates</div>
+      <div style="font-size:12px;color:#64748b;margin-bottom:10px">
+        The active prompt templates the chat assistant uses as system prompts. The attached Excel file lists, per
+        session, the templates it was given.
+      </div>
+      {% if templates %}
+      <div class="scroll">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:13px">
+        <tr style="background:#1e3a5f;color:#ffffff">
+          <th align="left" style="padding:8px 10px">Template</th>
+          <th align="left" style="padding:8px 10px">Feature</th>
+          <th align="left" style="padding:8px 10px">Last edited</th>
+        </tr>
+        {% for t in templates %}
+        <tr{% if t.changed %} style="background:#fffbeb"{% endif %}>
+          <td style="padding:7px 10px;border-bottom:1px solid #eef2f7">{{ t.name }}{% if t.changed %} <span style="background:#f59e0b;color:#ffffff;border-radius:3px;padding:1px 5px;font-size:10px">NEW / EDITED</span>{% endif %}</td>
+          <td style="padding:7px 10px;border-bottom:1px solid #eef2f7;color:#64748b">{{ t.feature }}</td>
+          <td style="padding:7px 10px;border-bottom:1px solid #eef2f7">{% if t.updated_at %}{{ t.updated_at.strftime("%Y-%m-%d") }}{% else %}never{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      </div>
+      {% else %}
+      <div style="font-size:13px;color:#64748b">No active prompt template is configured.</div>
+      {% endif %}
+    </td></tr>
+
+    <tr><td class="pad" style="padding:24px 28px 28px">
+      <div style="font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:14px">
+        The attached Excel file has a summary, the prompt templates, every session with the templates it used, and one
+        sheet per person with their messages. Cost is in USD.
+      </div>
+    </td></tr>
+  </table>
+</td></tr>
+</table>
+</body>
+</html>

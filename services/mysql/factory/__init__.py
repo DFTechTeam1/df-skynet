@@ -1,9 +1,9 @@
 from services.mysql.factory.df_engine_api_key_rotation_issues import DfEngineApiKeyRotationIssuesFactory
 from services.mysql.factory.df_engine_api_key_snapshots import DfEngineApiKeySnapshotsFactory
 from services.mysql.factory.df_engine_api_keys import DfEngineApiKeysFactory
+from services.mysql.factory.df_engine_bubble_compacts import DfEngineBubbleCompactsFactory
 from services.mysql.factory.df_engine_chat_assistants import DfEngineChatAssistantsFactory
 from services.mysql.factory.df_engine_attachments import DfEngineAttachmentsFactory
-from services.mysql.factory.df_engine_chat_errors import DfEngineChatErrorsFactory
 from services.mysql.factory.df_engine_chat_references import DfEngineChatReferencesFactory
 from services.mysql.factory.df_engine_chat_sessions import DfEngineChatSessionsFactory
 from services.mysql.factory.df_engine_elements import DfEngineElementsFactory
@@ -42,9 +42,9 @@ __all__ = [
     "DfEngineApiKeyRotationIssuesFactory",
     "DfEngineApiKeySnapshotsFactory",
     "DfEngineApiKeysFactory",
+    "DfEngineBubbleCompactsFactory",
     "DfEngineChatAssistantsFactory",
     "DfEngineAttachmentsFactory",
-    "DfEngineChatErrorsFactory",
     "DfEngineChatReferencesFactory",
     "DfEngineChatSessionsFactory",
     "DfEngineElementsFactory",

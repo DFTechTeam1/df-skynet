@@ -4,6 +4,8 @@ from utils import epoch_to_wib
 from utils.formatter import format_datetime
 
 VIDEO_REFERENCE_SKU = "video_tokens_with_video_input"
+HIDDEN_MODEL_WORDS = ("free", "batch", "beta")
+"""A model whose name or model id contains one of these (any case) is left out of the model list, for every type."""
 
 
 class ModelAction(BaseModel):

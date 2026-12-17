@@ -215,35 +215,38 @@ def test_delete_task_retries_then_gives_up(engine):
         search_sync.search_delete.run("uploaded_files", ["a"])
 
 
-def test_backfill_queues_what_is_not_indexed(monkeypatch):
+def test_backfill_upserts_inline_without_queueing(monkeypatch, engine):
+    answers = iter(
+        [
+            [_result(id=1, uid="r1", updated_at=None), _result(id=2, uid="r2", updated_at=None)],
+            [SimpleNamespace(id=3, uid="u1", type=UploadFileTypes.image, updated_at=None)],
+        ]
+    )
+
     class Q:
-        def __init__(self, rows):
-            self.rows = rows
+        def __getattr__(self, name):
+            return lambda *_: next(answers) if name == "all" else self
 
-        def join(self, *_):
-            return self
-
-        def filter(self, *_):
-            return self
-
-        def limit(self, *_):
-            return self
-
-        def all(self):
-            return self.rows
-
-    queues = iter([Q([("r1",), ("r2",)]), Q([("u1",)])])
-    db = SimpleNamespace(query=lambda *_: next(queues))
+    db = FakeDB(None)
+    db.query = lambda *_: Q()
 
     @contextmanager
     def fake():
         yield db
 
     monkeypatch.setattr(search_sync, "get_sync_db", fake)
+    monkeypatch.setattr(search_sync, "build_generation_doc", lambda r: {"objectID": r.uid})
+    monkeypatch.setattr(search_sync, "build_upload_doc", lambda r: {"objectID": r.uid})
     delay = MagicMock()
     monkeypatch.setattr(search_sync.search_upsert, "delay", delay)
     assert search_sync.search_backfill() == {"generations": 2, "uploads": 1}
-    assert [c.args for c in delay.call_args_list] == [("generation", "r1"), ("generation", "r2"), ("upload", "u1")]
+    delay.assert_not_called()
+    assert [c.args for c in engine.upsert.call_args_list] == [
+        ("main_generations", [{"objectID": "r1"}, {"objectID": "r2"}]),
+        ("uploaded_files", [{"objectID": "u1"}]),
+    ]
+    engine.delete.assert_not_called()
+    assert len(db.executed) == 2  # one indexed_at update per kind
 
 
 def test_worker_start_configures_both_indexes(engine):

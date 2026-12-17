@@ -2,7 +2,7 @@ from typing import Any, Literal
 from celery.signals import worker_ready
 from sqlalchemy import or_, update
 from log import logging
-from services.celery_app import celery_app
+from services.celery_app import SEARCH_BACKFILL, SEARCH_DELETE, SEARCH_UPSERT, celery_app
 from services.mysql import get_sync_db
 from services.mysql.model import DfEngineGenerationResults, DfEngineGenerations, DfEngineUploadFiles
 from services.mysql.model.df_engine_generations import GenerationStatuses
@@ -42,7 +42,7 @@ def ensure_index_settings(**_: Any) -> None:
         logging.exception("search index settings could not be applied")
 
 
-@celery_app.task(bind=True, name="df_engine.search_upsert", **TIMEOUT)
+@celery_app.task(bind=True, name=SEARCH_UPSERT, **TIMEOUT)
 def search_upsert(self, kind: SyncKind, uid: str) -> dict[str, Any]:
     """Make the index agree with the DB for one file: index it when it qualifies, otherwise remove it. Safe to repeat,
     so it covers create, rename, move and "stopped being main" alike. `indexed_at` is set only after Algolia accepted
@@ -79,7 +79,7 @@ def search_upsert(self, kind: SyncKind, uid: str) -> dict[str, Any]:
         raise self.retry(exc=exc, countdown=retry_countdown(self))
 
 
-@celery_app.task(bind=True, name="df_engine.search_delete", **TIMEOUT)
+@celery_app.task(bind=True, name=SEARCH_DELETE, **TIMEOUT)
 def search_delete(self, index: str, uids: list[str]) -> dict[str, Any]:
     """Remove documents of rows that no longer exist (the DB row is gone, so there is nothing to reload)."""
     try:
@@ -92,40 +92,53 @@ def search_delete(self, index: str, uids: list[str]) -> dict[str, Any]:
     return {"index": index, "deleted": len(uids)}
 
 
-def _not_indexed(model: Any) -> Any:
-    return or_(model.indexed_at.is_(None), model.indexed_at < model.updated_at)
-
-
-@celery_app.task(name="df_engine.search_backfill")
+@celery_app.task(name=SEARCH_BACKFILL, soft_time_limit=300, time_limit=360)
 def search_backfill() -> dict[str, int]:
-    """Queue `search_upsert` for every qualifying row that was never indexed or changed since. Re-runnable."""
+    """Index every qualifying row that was never indexed or changed since (the query already applies the same rules as
+    `generation_qualifies` / `upload_qualifies`). Upsert only: removal is `search_upsert` / `search_delete`'s job.
+    Re-runnable: a failed run leaves `indexed_at` untouched, so the next run picks the same rows up again."""
     with get_sync_db() as db:
-        generation_uids = [
-            uid
-            for (uid,) in db.query(DfEngineGenerationResults.uid)
+        generations = (
+            db.query(DfEngineGenerationResults)
+            .options(*generation_load_options())
             .join(DfEngineGenerations, DfEngineGenerations.id == DfEngineGenerationResults.generation_id)
             .filter(
                 DfEngineGenerationResults.is_main.is_(True),
                 DfEngineGenerations.kind.in_(GENERATION_KINDS),
                 DfEngineGenerations.status == GenerationStatuses.success,
-                _not_indexed(DfEngineGenerationResults),
+                or_(
+                    DfEngineGenerationResults.indexed_at.is_(None),
+                    DfEngineGenerationResults.indexed_at < DfEngineGenerationResults.updated_at,
+                ),
             )
             .limit(BACKFILL_BATCH)
             .all()
-        ]
-        upload_uids = [
-            uid
-            for (uid,) in db.query(DfEngineUploadFiles.uid)
+        )
+        uploads = (
+            db.query(DfEngineUploadFiles)
+            .options(*upload_load_options())
             .filter(
                 DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video)),
-                _not_indexed(DfEngineUploadFiles),
+                or_(
+                    DfEngineUploadFiles.indexed_at.is_(None),
+                    DfEngineUploadFiles.indexed_at < DfEngineUploadFiles.updated_at,
+                ),
             )
             .limit(BACKFILL_BATCH)
             .all()
-        ]
-    for uid in generation_uids:
-        search_upsert.delay("generation", uid)  # type: ignore
-    for uid in upload_uids:
-        search_upsert.delay("upload", uid)  # type: ignore
-    logging.info(f"search_backfill queued generations={len(generation_uids)} uploads={len(upload_uids)}")
-    return {"generations": len(generation_uids), "uploads": len(upload_uids)}
+        )
+
+        engine = get_search_engine()
+        if generations:
+            engine.upsert(MAIN_GENERATIONS, [build_generation_doc(row) for row in generations])
+        if uploads:
+            engine.upsert(UPLOADED_FILES, [build_upload_doc(row) for row in uploads])
+        for model, rows in ((DfEngineGenerationResults, generations), (DfEngineUploadFiles, uploads)):
+            if rows:  # updated_at is written back as-is, same reason as in `search_upsert`
+                db.execute(
+                    update(model)
+                    .where(model.id.in_([row.id for row in rows]))
+                    .values(indexed_at=local_time(), updated_at=model.updated_at)
+                )
+    logging.info(f"search_backfill synced generations={len(generations)} uploads={len(uploads)}")
+    return {"generations": len(generations), "uploads": len(uploads)}

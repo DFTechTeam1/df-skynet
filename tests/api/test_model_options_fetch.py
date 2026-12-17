@@ -202,3 +202,74 @@ async def test_list_response_is_cached_with_a_ttl(authed_client):
     key = CacheKeys().model_pagination_refactored(page=1, itemsPerPage=500, search=prefix)
     assert await redis.exists(key)
     assert await redis.ttl(key) > 0
+
+
+# ---- models whose name or model id contains free, batch or beta are never listed ------------------------------------
+
+
+def _make(prefix, label, **extra):
+    return DfEngineModelOptionsFactory.create(
+        name=f"{prefix}-{label}", is_available=True, is_enabled=False, is_main=False, **{"type": "text", **extra}
+    )
+
+
+@pytest.mark.asyncio
+async def test_models_with_free_batch_or_beta_in_the_name_are_hidden_for_every_type(authed_client):
+    """Any case, every type: only the plain model of each type comes back."""
+    prefix = f"Hide{uuid4().hex[:8]}"
+    plain = [_make(prefix, f"plain-{kind}", type=kind) for kind in ("text", "image", "video")]
+    for kind in ("text", "image", "video"):
+        for word in ("Free", "BATCH", "beta", "fReE"):
+            _make(prefix, f"{word}-{kind}", type=kind)
+
+    resp = await authed_client.call("GET", URL, params={"search": prefix})
+    data = resp.json()["data"]
+    assert sorted(item["name"] for item in data["paginated"]) == sorted(row.name for row in plain)
+    assert data["totalData"] == 3
+
+
+@pytest.mark.asyncio
+async def test_models_with_a_hidden_word_in_the_model_id_are_hidden_too(authed_client):
+    prefix = f"HideId{uuid4().hex[:8]}"
+    plain = _make(prefix, "plain", model_id=f"vendor/{prefix}-plain")
+    _make(prefix, "a", model_id=f"vendor/{prefix}-a:free")
+    _make(prefix, "b", model_id=f"vendor/{prefix}-b-BATCH")
+    _make(prefix, "c", model_id=f"vendor/{prefix}-c-beta")
+
+    resp = await authed_client.call("GET", URL, params={"search": prefix})
+    assert [item["name"] for item in resp.json()["data"]["paginated"]] == [plain.name]
+
+
+@pytest.mark.asyncio
+async def test_hidden_models_do_not_shorten_a_page_or_inflate_the_total(authed_client):
+    """The rule runs in SQL: the count and the pages only see the visible models."""
+    prefix = f"HidePage{uuid4().hex[:8]}"
+    visible = [_make(prefix, f"model-{n}") for n in range(3)]
+    for word in ("free", "batch", "beta"):
+        _make(prefix, f"{word}-model")
+
+    first = (await authed_client.call("GET", URL, params={"search": prefix, "page": 1, "itemsPerPage": 2})).json()[
+        "data"
+    ]
+    second = (await authed_client.call("GET", URL, params={"search": prefix, "page": 2, "itemsPerPage": 2})).json()[
+        "data"
+    ]
+    assert first["totalData"] == second["totalData"] == 3
+    assert [len(first["paginated"]), len(second["paginated"])] == [2, 1]
+    assert sorted(item["name"] for item in first["paginated"] + second["paginated"]) == sorted(r.name for r in visible)
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_model_can_still_be_read_by_uid(authed_client):
+    """Only the list hides them: detail, enable, main and the rest keep working on every stored model."""
+    prefix = f"HideDetail{uuid4().hex[:8]}"
+    row = _make(prefix, "free")
+    resp = await authed_client.call("GET", f"{URL}/{row.uid}")
+    assert resp.status_code == 200 and resp.json()["data"]["name"] == row.name
+
+
+@pytest.mark.asyncio
+async def test_the_list_cache_key_carries_the_hidden_words():
+    """A page cached before the list started hiding these models can never be served: the key differs."""
+    key = CacheKeys().model_pagination_refactored(page=1, itemsPerPage=500)
+    assert key.endswith(":hidden=free,batch,beta")

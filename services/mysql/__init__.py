@@ -205,10 +205,14 @@ def query_sync(
 
 
 def get_usd_rate(db: Session) -> Decimal:
-    """USD->base-currency rate from the `get_currency_rate` procedure; 0 if the call fails."""
     try:
         row = db.execute(text("CALL get_currency_rate('USD')")).fetchone()
         return Decimal(str(row[0])) if row else Decimal("0")
     except Exception:
         logging.error(f"get_usd_rate failed, storing 0: {traceback.format_exc()}")
         return Decimal("0")
+
+
+def fill_exchange_rate(_mapper: Any, connection: Any, target: Any) -> None:
+    if target.cost and not target.exchange_rate:
+        target.exchange_rate = get_usd_rate(connection)
