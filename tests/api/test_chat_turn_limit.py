@@ -1,5 +1,4 @@
-"""The chat's turn limit against the real database: marking a full chat dead, the bulk sync when the admin changes the
-limit, and the rule that `is_dead` and `is_compacting` are never both true."""
+"""The chat's turn limit against the real database: marking a full chat dead, the sync helper, and the rule that `is_dead` and `is_compacting` are never both true."""
 
 import pytest
 from sqlalchemy import select, update
@@ -115,42 +114,18 @@ async def test_lowering_the_limit_marks_over_limit_chats_dead_but_leaves_compact
 
 
 @pytest.mark.asyncio
-async def test_the_admin_changing_the_limit_updates_the_chats_right_away(
+async def test_the_admin_changing_the_limit_does_not_touch_any_chat(
     authed_client, db_session, chat_ctx, chat_settings, user_id
 ):
+    """No bulk update on save: a chat only learns it is full (and is marked dead) when someone tries to use it."""
     await chat_settings(max_chat_messages=500)
-    session, _ = make_chat_session(chat_ctx, user_id, _turns(5), is_dead=True)  # full under a limit of 10
+    full_after_lowering, _ = make_chat_session(chat_ctx, user_id, _turns(5))
+    dead_before_raising, _ = make_chat_session(chat_ctx, user_id, _turns(5), is_dead=True)
 
-    await chat_settings(max_chat_messages=500)  # same limit: its sync revives nothing it should not touch
-    assert (await _flags(db_session, session))[0] is False  # 5 turns are not full under 500
+    await chat_settings(max_chat_messages=10)  # 5 turns are full now
+    assert await _flags(db_session, full_after_lowering) == (False, False)
+    assert await _flags(db_session, dead_before_raising) == (True, False)
 
-    await chat_settings(max_chat_messages=10)
-    assert await _flags(db_session, session) == (True, False)
-
-
-@pytest.mark.asyncio
-async def test_saving_the_same_limit_again_does_not_touch_the_chats(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, monkeypatch
-):
     await chat_settings(max_chat_messages=500)
-    calls = []
-
-    async def spy(self, max_chat_messages):
-        calls.append(max_chat_messages)
-
-    monkeypatch.setattr(ChatSessionRepository, "sync_dead_sessions", spy)
-    payload = (await authed_client.call("GET", "/api/setting")).json()["data"]
-    body = {
-        "assistant_model": payload["assistant_model"]["uid"],
-        "project_class_limitations": [
-            {"id": item["id"], "token_usage_limit": item["token_usage_limit"]}
-            for item in payload["project_class_limitations"]
-            if item.get("token_usage_limit") is not None
-        ],
-        "chat_assistant_settings": {"max_chat_messages": 500, "max_unique_attachments": 50},
-    }
-    assert (await authed_client.call("POST", "/api/setting", json=body)).status_code == 200
-    assert calls == []
-    body["chat_assistant_settings"]["max_chat_messages"] = 400
-    assert (await authed_client.call("POST", "/api/setting", json=body)).status_code == 200
-    assert calls == [400]
+    assert await _flags(db_session, full_after_lowering) == (False, False)
+    assert await _flags(db_session, dead_before_raising) == (True, False)

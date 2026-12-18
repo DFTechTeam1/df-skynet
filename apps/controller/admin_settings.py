@@ -31,7 +31,6 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_model_options import ModelUsageTypes
 from services.redis import get_json, set_json, delete_pattern
-from services.repository.chat_sessions import ChatSessionRepository
 
 
 SETTING_CODE = "admin_setting"
@@ -305,12 +304,6 @@ class AdminSettingsController(CoreDependencies):
                     )
                 else:
                     await self.model_option_repo.update(filters=demote, values={"is_main": False})  # type: ignore
-
-            previous_max = (previous.get("chat_assistant_settings") or {}).get("max_chat_messages")
-            new_max = incoming["chat_assistant_settings"]["max_chat_messages"]
-            if previous_max != new_max:
-                # Chats that were full may have room now (or the other way round): update them right away
-                await ChatSessionRepository(self.db).sync_dead_sessions(new_max)
 
             changed = bool(previous) and previous != incoming
             if changed:
