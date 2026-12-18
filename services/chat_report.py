@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formataddr
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from openpyxl import Workbook
@@ -15,9 +14,10 @@ from sqlalchemy import case, column, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 from schemas.payload.feature_management import FeatureTypes
 from log import logging
-from utils import local_time
+from utils import get_project_root, local_time
 from static.variables.chat_assistant import PARAMS_INSTRUCTION, PREVIOUS_SUMMARY_PREFIX
 from services.mysql.model import (
+    DfEngineBubbleCompacts,
     DfEngineChatAssistants,
     DfEngineChatSessions,
     DfEngineFeaturePromptMappings,
@@ -31,19 +31,20 @@ from services.mysql.model import (
 # The mail credentials live in the ERP `settings` table (key/value rows), the receivers in the env
 MAIL_KEYS = ("email_host", "email_port", "username", "password", "sender_email", "sender_name")
 SETTINGS = table("settings", column("key"), column("value"))
-CHAT_REPORT_SUBJECT = "Chat assistant report {year}-{month:02d}"
+ROLES = table("roles", column("id"), column("name"))
+MODEL_ROLES = table("model_has_roles", column("role_id"), column("model_id"))
+CHAT_REPORT_SUBJECT = "Dfactory AI Chat Assistant - Monthly Usage & Cost Report ({month_name} {year})"
 CHAT_REPORT_FILENAME = "chat-assistant-report-{year}-{month:02d}.xlsx"
 EXCEL_CELL_MAX_CHARS = 32000
-
-TOP_PROJECTS = 5  # the email lists the costliest projects only, the Excel file has all of them
-# The email template is an HTML file in static/html
+TOP_PROJECTS = 5
 _env = Environment(
-    loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "static" / "html"),
+    loader=FileSystemLoader(get_project_root() / "static" / "html"),
     autoescape=select_autoescape(["html"]),
 )
 
 CHAT = DfEngineChatAssistants
 SESSION = DfEngineChatSessions
+COMPACT = DfEngineBubbleCompacts
 
 
 def month_range(year: int, month: int) -> tuple[datetime, datetime]:
@@ -74,7 +75,18 @@ class ChatReportService:
         was started earlier. Also the active prompt templates."""
         start, end = month_range(year, month)
         person = func.coalesce(Employees.nickname, Employees.name, Users.username, Users.email)
+        root_user_ids = (
+            select(MODEL_ROLES.c.model_id)
+            .join(ROLES, ROLES.c.id == MODEL_ROLES.c.role_id)
+            .where(ROLES.c.name == "root")
+        )
         in_month = (CHAT.sent_at >= start, CHAT.sent_at < end)  # type: ignore
+        # ponytail: compacts have no date column, so every compact of the session counts, not just this month's
+        compact_cost = (
+            select(func.coalesce(func.sum(COMPACT.cost), 0))
+            .where(COMPACT.session_id == SESSION.id)  # type: ignore
+            .scalar_subquery()
+        )
         not_system = case((CHAT.role != "system", 1), else_=0)
         sessions = (
             (
@@ -86,14 +98,14 @@ class ChatReportService:
                         Projects.name.label("project"),  # type: ignore
                         person.label("person"),
                         func.sum(not_system).label("messages"),
-                        func.sum(CHAT.cost).label("cost"),
+                        (func.sum(CHAT.cost) + compact_cost).label("cost"),
                         func.sum(case((CHAT.has_generation_prompt.is_(True), 1), else_=0)).label("prompts"),
                     )
                     .join(CHAT, CHAT.session_id == SESSION.id)
                     .join(Projects, Projects.id == SESSION.project_id)
                     .join(Users, Users.id == SESSION.created_by)
                     .outerjoin(Employees, Employees.id == Users.employee_id)
-                    .where(*in_month)
+                    .where(*in_month, Users.id.not_in(root_user_ids))
                     .group_by(SESSION.id, Projects.name, person)
                     .order_by(Projects.name, person, SESSION.created_at)
                 )
@@ -255,9 +267,12 @@ def build_workbook(year: int, month: int, data: dict[str, Any]) -> bytes:
         ("Cost (USD)", sum(r["cost"] for r in rows), MONEY),
     ]
     for i, (label, value, fmt) in enumerate(kpis, 1):
-        ws.cell(row=4, column=i, value=label).font = Font(color="64748B", size=9)
+        head = ws.cell(row=4, column=i, value=label)
+        head.font, head.fill = Font(bold=True, color="FFFFFF"), HEAD_FILL
+        head.alignment = Alignment(wrap_text=True, vertical="center")
         c = ws.cell(row=5, column=i, value=value)
-        c.font, c.number_format = Font(bold=True, size=14), fmt
+        c.font, c.number_format = Font(bold=True, size=12), fmt
+        c.alignment = Alignment(horizontal="left")
     write_table(
         ws,
         8,
@@ -384,7 +399,7 @@ def send_report_email(
     """Runs as a background task: a failure is logged, never raised. `mail` is `ChatReportService.mail_settings`."""
     try:
         msg = EmailMessage()
-        msg["Subject"] = CHAT_REPORT_SUBJECT.format(year=year, month=month)
+        msg["Subject"] = CHAT_REPORT_SUBJECT.format(year=year, month_name=calendar.month_name[month])
         msg["From"] = formataddr((mail["sender_name"], mail["sender_email"]))
         msg["To"] = ", ".join(recipients)
         msg.set_content("Your email client does not show HTML. The report is attached.")
