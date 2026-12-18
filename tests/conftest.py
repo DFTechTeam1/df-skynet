@@ -1,3 +1,4 @@
+import json
 from urllib.parse import urlencode
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -59,12 +60,10 @@ def _reset_rate_limiter():
     the current test instead of accumulating across the whole session.
     """
     from apps.controller.core import CoreDependencies
-    from apps.dependency.rate_limitter import RateLimiter, generation_limiter
+    from apps.dependency.rate_limitter import RateLimiter
     from apps.main import app
 
     CoreDependencies.throttle.dependency.limiter.bucket_factory.buckets.clear()
-    # `generation_throttle` is a function wrapping this shared limiter, so the route scan below misses it
-    generation_limiter.limiter.bucket_factory.buckets.clear()
     # per-route `dependencies=[Depends(rate_limit(n, s))]` limiters (e.g. the 5/min generation create)
     # are separate instances, so clear those too
     for route in app.routes:
@@ -72,26 +71,6 @@ def _reset_rate_limiter():
             if isinstance(dep.dependency, RateLimiter):
                 dep.dependency.limiter.bucket_factory.buckets.clear()
     yield
-
-
-@pytest.fixture
-def fake_enhance(monkeypatch):
-    """Generate/edit flows call `enhance_prompt` when no enhance_uid is given; return "ENHANCED" instead of
-    hitting OpenRouter. `calls` records each input prompt; set `error` to make the enhancer fail."""
-
-    class Fake:
-        calls: list[str] = []
-        error = None
-
-    async def fake(prompt, model_id, api_key, user_id, image_urls=None):
-        Fake.calls.append(prompt)
-        if Fake.error:
-            raise Fake.error
-        return {"text": "ENHANCED", "status_code": 200, "usage": {}}
-
-    Fake.calls, Fake.error = [], None
-    monkeypatch.setattr("apps.controller.generations.enhance_prompt", fake)
-    return Fake
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -117,6 +96,7 @@ async def _clear_all_redis_caches():
         "prompt_template:list:*",
         "prompt_template:detail:*",
         "model_option:*",
+        "models:*",
         "api_key_management:*",
         "setting:*",
         "user_preference:*",
@@ -342,7 +322,7 @@ async def project_task(db_session) -> ProjectTasks:
             await db_session.execute(
                 select(ProjectTasks)
                 .join(Projects, Projects.id == ProjectTasks.project_id)  # type: ignore
-                .where(Projects.status == 1, ProjectTasks.status != 4)  # ongoing project, task not completed
+                .where(Projects.status == 1, ProjectTasks.status == 1)  # ongoing project, ongoing task
                 .options(selectinload(ProjectTasks.project))  # type: ignore
                 .limit(1)
             )
@@ -514,7 +494,7 @@ class _FakeOpenRouterResponse:
 
 class _FakeOpenRouterCaller:
     """Drop-in replacement for `services.api_caller.APICaller` scoped to
-    `apps.controller.api_key_management` only — fabricates OpenRouter
+    `apps.controller.api_keys` only — fabricates OpenRouter
     responses instead of making a real HTTP call, so tests never touch a
     real OpenRouter account. POST /keys returns a fresh, unique key/hash
     pair each call; PATCH/DELETE return an empty 200 (matching a real
@@ -550,11 +530,11 @@ class _FakeOpenRouterCaller:
 @pytest.fixture
 def mock_openrouter(monkeypatch):
     """Bypasses every real OpenRouter call made through
-    `apps.controller.api_key_management.call_openrouter` — the controller
+    `apps.controller.api_keys.call_openrouter` — the controller
     module's own `APICaller` reference is replaced, so this has no effect on
     `client`/`authed_client` (which hold their own `services.api_caller.APICaller`
     reference for talking to this app itself)."""
-    monkeypatch.setattr("apps.controller.api_key_management.APICaller", _FakeOpenRouterCaller)
+    monkeypatch.setattr("apps.controller.api_keys.APICaller", _FakeOpenRouterCaller)
 
 
 class _FakeModelSyncResponse:
@@ -575,7 +555,7 @@ class _FakeModelSyncResponse:
 
 class _FakeModelSyncCaller:
     """Drop-in replacement for `APICaller` scoped to
-    `apps.controller.model_management`. `GET` returns a 200 `{"data": [...]}`
+    `apps.controller.model_options`. `GET` returns a 200 `{"data": [...]}`
     for any path a test configured via `mock_model_sync.set(path, items)`;
     an unconfigured path returns a 5xx so the endpoint's `is_error` guard
     skips that usage type instead of treating it as "OpenRouter returned zero
@@ -601,6 +581,9 @@ class _FakeModelSyncCaller:
             return _FakeModelSyncResponse(200, {"data": self.responses[path]}, path)
         return _FakeModelSyncResponse(502, {"error": {"message": "not configured for this test"}}, path)
 
+    async def openrouter(self, method: str, url: str, user_id: int, **kwargs: Any) -> _FakeModelSyncResponse:
+        return await self.call(method, url)
+
 
 @pytest.fixture
 def mock_model_sync(monkeypatch):
@@ -610,7 +593,7 @@ def mock_model_sync(monkeypatch):
     and `/images/models`. See `_FakeModelSyncCaller` for why unconfigured
     paths fail safe rather than default to an empty model list."""
     _FakeModelSyncCaller.responses = {}
-    monkeypatch.setattr("apps.controller.model_management.APICaller", _FakeModelSyncCaller)
+    monkeypatch.setattr("apps.controller.model_options.APICaller", _FakeModelSyncCaller)
     return SimpleNamespace(set=lambda path, items: _FakeModelSyncCaller.responses.__setitem__(path, items))
 
 
@@ -618,9 +601,217 @@ def mock_model_sync(monkeypatch):
 def as_roles(app, user_id):
     """`as_roles([...])` makes the authenticated user carry exactly those JWT roles for the rest of the test."""
     from apps.dependency.auth import get_user
+    from utils import is_overrider
 
     def _set(roles: list[str]) -> None:
-        app.dependency_overrides[get_user] = lambda: {"user_id": user_id, "roles": roles, "permissions": []}
+        user = {"user_id": int(user_id), "roles": roles, "permissions": [], "is_overrider": is_overrider(roles)}
+        app.dependency_overrides[get_user] = lambda: user
 
     yield _set
     app.dependency_overrides.pop(get_user, None)
+
+
+@pytest_asyncio.fixture
+async def chat_ctx(db_session, user_id):
+    """Menu / project a chat session can hang on. The project is one the chat endpoints already worked for
+    (the authenticated user has a finished assistant reply there), so its lead, API key and class are in place;
+    falls back to a project the chat controller accepts (see below) and any menu when the DB has no such chat yet."""
+    from services.mysql.model import (
+        DfEngineChatAssistants,
+        DfEngineChatSessions,
+        DfEngineMenus,
+        Projects,
+    )
+
+    row = (
+        await db_session.execute(
+            select(
+                DfEngineChatSessions.project_id,
+                DfEngineChatSessions.menu_id,
+                Projects.project_class_id,
+                Projects.uid,
+                DfEngineMenus.uid,
+            )
+            .join(DfEngineChatAssistants, DfEngineChatAssistants.session_id == DfEngineChatSessions.id)  # type: ignore
+            .join(Projects, Projects.id == DfEngineChatSessions.project_id)  # type: ignore
+            .join(DfEngineMenus, DfEngineMenus.id == DfEngineChatSessions.menu_id)  # type: ignore
+            .where(
+                DfEngineChatSessions.created_by == int(user_id),  # type: ignore
+                DfEngineChatAssistants.role == "assistant",  # type: ignore
+                DfEngineChatAssistants.status_code == 200,  # type: ignore
+                Projects.project_class_id.isnot(None),  # type: ignore
+            )
+            .order_by(DfEngineChatSessions.id.desc())  # type: ignore
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        # No earlier chat to borrow from (fresh/dev DB): pick a project the chat controller accepts, i.e. it has a
+        # class, is ongoing, has exactly one lead PIC, and that lead has exactly one main API key. Any menu will do.
+        from services.mysql.model import ProjectPersonInCharges
+        from services.mysql.model.projects import PROJECT_STATUS_ONGOING
+
+        single_lead_projects = (
+            select(ProjectPersonInCharges.project_id)  # type: ignore
+            .where(ProjectPersonInCharges.is_lead.is_(True))  # type: ignore
+            .group_by(ProjectPersonInCharges.project_id)  # type: ignore
+            .having(func.count() == 1)
+        )
+        project = (
+            await db_session.execute(
+                select(Projects.id, Projects.project_class_id, Projects.uid)
+                .join(ProjectPersonInCharges, ProjectPersonInCharges.project_id == Projects.id)  # type: ignore
+                .join(DfEngineApiKeys, DfEngineApiKeys.employee_id == ProjectPersonInCharges.pic_id)  # type: ignore
+                .where(
+                    Projects.project_class_id.isnot(None),  # type: ignore
+                    Projects.status == PROJECT_STATUS_ONGOING,  # type: ignore
+                    Projects.id.in_(single_lead_projects),  # type: ignore
+                    ProjectPersonInCharges.is_lead.is_(True),  # type: ignore
+                    DfEngineApiKeys.is_main.is_(True),  # type: ignore
+                )
+                .group_by(Projects.id, Projects.project_class_id, Projects.uid)
+                .having(func.count(DfEngineApiKeys.id) == 1)
+                .limit(1)
+            )
+        ).first()
+        menu = (await db_session.execute(select(DfEngineMenus.id, DfEngineMenus.uid).limit(1))).first()
+        assert project is not None, (
+            "DB has no ongoing project with a class, one lead PIC and that lead's one main API key"
+        )
+        assert menu is not None, "DB has no menu to fixture against"
+        row = (project[0], menu[0], project[1], project[2], menu[1])
+    await db_session.commit()
+    return SimpleNamespace(
+        project_id=row[0],
+        menu_id=row[1],
+        class_id=row[2],
+        project_uid=row[3],
+        menu_uid=row[4],
+    )
+
+
+@pytest_asyncio.fixture
+async def chat_features(db_session):
+    """Makes sure an active `chat_assistant` and `enhance_prompt` feature (each with one template) exist, as the
+    seeder leaves them. Only the ones this fixture had to create are removed afterwards."""
+    from sqlalchemy import delete
+    from schemas.payload.feature_management import FeatureTypes
+    from services.mysql.factory.df_engine_features import DfEngineFeaturesFactory
+    from services.mysql.model import DfEngineFeaturePromptMappings, DfEngineFeatures, DfEnginePromptTemplates
+
+    created = []
+    for feature_type in (FeatureTypes.chat_assistant, FeatureTypes.enhance_prompt):
+        found = (
+            await db_session.execute(
+                select(DfEngineFeatures.id).where(  # type: ignore
+                    DfEngineFeatures.type == feature_type,
+                    DfEngineFeatures.is_active.is_(True),  # type: ignore
+                )
+            )
+        ).first()
+        if found is None:
+            created.append(DfEngineFeaturesFactory.create(type=feature_type).id)
+    await db_session.commit()
+    yield
+    for feature_id in created:
+        template_ids = (
+            (
+                await db_session.execute(
+                    select(DfEngineFeaturePromptMappings.template_id).where(  # type: ignore
+                        DfEngineFeaturePromptMappings.feature_id == feature_id  # type: ignore
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await db_session.execute(
+            delete(DfEngineFeaturePromptMappings).where(DfEngineFeaturePromptMappings.feature_id == feature_id)  # type: ignore
+        )
+        await db_session.execute(delete(DfEngineFeatures).where(DfEngineFeatures.id == feature_id))  # type: ignore
+        if template_ids:
+            await db_session.execute(
+                delete(DfEnginePromptTemplates).where(DfEnginePromptTemplates.id.in_(template_ids))  # type: ignore
+            )
+    await db_session.commit()
+
+
+@pytest.fixture
+def chat_calls(monkeypatch):
+    """Replaces the RabbitMQ publish and the `chat-insertion` push of the chat controller; records both in order."""
+    calls = SimpleNamespace(events=[], published=[], insertions=[])
+
+    async def publish(message, queue_name=None):
+        calls.events.append("publish")
+        calls.published.append(message)
+
+    def insertion(status, session_uid, user_chat_uid=None):
+        calls.events.append("insertion")
+        calls.insertions.append((status, session_uid, user_chat_uid))
+
+    # create and resend still live in the controller module; continue and transfer have their own service
+    for module in ("apps.controller.chat_assistants", "services.chat_continue"):
+        monkeypatch.setattr(f"{module}.publish_message", publish)
+        monkeypatch.setattr(f"{module}.send_chat_insertion", insertion)
+    monkeypatch.setattr("services.chat_transfer.publish_message", publish)
+    return calls
+
+
+@pytest.fixture
+def fail_chat_insert(monkeypatch):
+    """Makes `AsyncSession.add_all` fail for chat rows only, which is what saving a message uses first."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    add_all = AsyncSession.add_all
+
+    def boom(self, instances):
+        instances = list(instances)
+        if any(type(row).__name__.startswith("DfEngineChat") for row in instances):
+            raise RuntimeError("insert failed")
+        return add_all(self, instances)
+
+    monkeypatch.setattr(AsyncSession, "add_all", boom)
+
+
+@pytest_asyncio.fixture
+async def chat_settings(authed_client, db_session, chat_ctx):
+    """`await chat_settings(max_chat_messages=...)` saves fresh global settings with an assistant model, a very high
+    spend limit for the chat project's class and the given chat limit. The settings (and their log) the DB had before
+    are put back afterwards, so later tests that rely on them still find them."""
+    from sqlalchemy import insert
+    from services.mysql.factory.df_engine_model_options import DfEngineModelOptionsFactory
+    from services.mysql.model import DfEngineProjectSettings, DfEngineSettingLogs, DfEngineSettings
+    from services.redis import client as redis_client, delete_pattern
+    from tests.helpers import SETTING_CACHE_PATTERNS, clear_setting_state
+
+    models = (DfEngineSettings, DfEngineProjectSettings, DfEngineSettingLogs)
+    snapshot = {}
+    for model in models:
+        stmt = select(model)
+        if model is DfEngineSettings:  # other codes (e.g. the OpenRouter credits cache) are not touched by the reset
+            stmt = stmt.where(DfEngineSettings.code == "admin_setting")  # type: ignore
+        rows = (await db_session.execute(stmt)).scalars().all()
+        snapshot[model] = [{c.name: getattr(r, c.name) for c in model.__table__.columns} for r in rows]
+    await db_session.commit()
+
+    async def save(max_chat_messages: int = 500):
+        await clear_setting_state(db_session)
+        model = DfEngineModelOptionsFactory.create(type="text", is_available=True, is_enabled=True)
+        payload = {
+            "assistant_model": model.uid,
+            "project_class_limitations": [{"id": chat_ctx.class_id, "token_usage_limit": 1_000_000}],
+            "chat_assistant_settings": {"max_chat_messages": max_chat_messages, "max_unique_attachments": 50},
+        }
+        resp = await authed_client.call("POST", "/api/setting", json=payload)
+        assert resp.status_code == 200, resp.text
+        return model
+
+    yield save
+
+    await clear_setting_state(db_session)
+    for model in models:
+        if snapshot[model]:
+            await db_session.execute(insert(model.__table__), snapshot[model])
+    await db_session.commit()
+    for pattern in SETTING_CACHE_PATTERNS:
+        await delete_pattern(redis_client(), pattern)

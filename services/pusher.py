@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import Optional, Literal
 from pusher import Pusher
 from apps.secret import PUSHER_APP_CLUSTER, PUSHER_APP_ID, PUSHER_APP_KEY, PUSHER_APP_SECRET
 from log import logging
@@ -57,16 +57,53 @@ def broadcast_generation_status(
         broadcast_token()
 
 
-def broadcast_prompt_enhancer(
-    project_uid: str, task_uid: str, user_id: int, gid: str, status: str, error: Optional[str] = None
+def send_chat_assistant(status: Literal["success", "failed"], session_uid: str, chat_uid: Optional[str] = None) -> None:
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-response", {"s": status, "cid": chat_uid})
+    except Exception:
+        logging.exception(f"pusher chat broadcast failed session_uid={session_uid} chat_uid={chat_uid}")
+
+
+def send_max_conversation_reached(session_uid: str) -> None:
+    """Tells the FE the chat holds `max_chat_messages` messages, so it can only continue via transfer knowledge."""
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "max-conversation-reached", {"reached": True})
+    except Exception:
+        logging.exception(f"pusher max conversation failed session_uid={session_uid}")
+
+
+def send_compacting_session(
+    status: Literal["on_progress", "success", "failed"], session_uid: str, progress: int = 0
 ) -> None:
-    """status is "success" or "failed", same as the generation-status event."""
     try:
         get_pusher().trigger(
-            f"prompt-enhancer-project-{project_uid}-task-{task_uid}-user-{user_id}",
-            "prompt-enhancer",
-            {"s": status, "gid": gid, "e": error},
+            f"chat-sessions-{session_uid}", "compacting-session", {"status": status, "progress": progress}
         )
     except Exception:
-        logging.exception(f"pusher prompt-enhancer broadcast failed user_id={user_id} gid={gid} status={status}")
-    broadcast_token()
+        logging.exception(f"pusher compacting session failed session_uid={session_uid} progress={progress}")
+
+    if status in ("success", "failed"):
+        broadcast_token()
+
+
+def send_chat_insertion(status: Literal["success", "failed"], session_uid: str, chat_uid: Optional[str] = None) -> None:
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-insertion", {"s": status, "cid": chat_uid})
+    except Exception:
+        logging.exception(f"pusher chat insertion failed session_uid={session_uid} chat_uid={chat_uid}")
+
+
+def send_new_session(session_uid: str, new_session_uid: str) -> None:
+    """Transfer knowledge is done: tells the FE, on the channel of the chat it came from, which new session to open."""
+    try:
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "new-session", {"uid": new_session_uid})
+    except Exception:
+        logging.exception(f"pusher new session failed session_uid={session_uid} new_session_uid={new_session_uid}")
+
+
+def send_new_session_error(user_id: int, message: str) -> None:
+    """Transfer knowledge failed: tells the FE why, on the user's own channel (no new session exists to point at)."""
+    try:
+        get_pusher().trigger(f"chat-assistant-{user_id}", "new-session", {"error": message})
+    except Exception:
+        logging.exception(f"pusher new session error failed user_id={user_id}")

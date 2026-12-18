@@ -79,12 +79,11 @@ def test_flag_orphans_resets_success_row_creates_missing_and_skips_failed():
     done = SimpleNamespace(upload_status=UploadStatuses.success, sweep_attempts=0, needs_reconciliation=False)
     dead = SimpleNamespace(upload_status=UploadStatuses.failed, sweep_attempts=12, needs_reconciliation=True)
     db = MagicMock()
-    db.query.return_value.outerjoin.return_value.filter.return_value.all.return_value = [
-        (1, done),
-        (2, None),
-        (3, dead),
-    ]
-    with patch.object(udin_sweep, "get_sync_db", lambda: _db_ctx(db)):
+    orphans = [(1, done), (2, None), (3, dead)]
+    with (
+        patch.object(udin_sweep, "get_sync_db", lambda: _db_ctx(db)),
+        patch.object(udin_sweep, "find_orphan_generations", return_value=orphans),
+    ):
         assert udin_sweep.flag_orphans() == 2
     assert done.upload_status == UploadStatuses.pending and done.needs_reconciliation is True
     created = db.add.call_args_list[1].args[0]

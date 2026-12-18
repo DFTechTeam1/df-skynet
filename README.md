@@ -45,7 +45,7 @@ DF Engine isn't a separate product with its own accounts — it shares the same 
 
 FastAPI + [fastapi-controller](https://pypi.org/project/fastapi-controller/) · SQLModel/SQLAlchemy (async, MySQL) · Alembic · Celery + Redis · Pusher · pydantic-ai/OpenRouter · Scalar API docs · pytest · uv · ruff. Python 3.11+ (see `.python-version`).
 
-All routes are served under `/api` (e.g. `GET /api/menu-management`). Interactive API docs (Scalar) come from [apps/controller/common.py](apps/controller/common.py) and [config/openapi.py](config/openapi.py).
+All routes are served under `/api` (e.g. `GET /api/menu-management`). Interactive API docs (Scalar) come from [apps/controller/systems.py](apps/controller/systems.py) and [config/openapi.py](config/openapi.py).
 
 ## API modules
 
@@ -130,12 +130,13 @@ sh script/run_server.sh --env dev   # API on http://127.0.0.1:10000 (stg: 11000,
 Generation needs the Celery workers too (the API alone will accept jobs but nothing will process them):
 
 ```bash
-celery -A services.celery_app:celery_app worker -Q image_generation,video_generation,prompt_enhancement -n generation@%h
+celery -A services.celery_app:celery_app worker -Q image_generation,video_generation -n generation@%h
 celery -A services.celery_app:celery_app worker -Q udin_uploads -n udin@%h
-celery -A services.celery_app:celery_app beat      # periodic udin_sweep
+celery -A services.celery_app:celery_app worker -Q thumbnail --concurrency=1 -n thumbnail@%h
+celery -A services.celery_app:celery_app beat      # periodic udin_sweep, generation_reaper, search_backfill
 ```
 
-Run the standalone scheduled scripts with `sh script/run_cronjob.sh --env dev --path cronjob/sync_models.py` (also `cronjob/rotate_api_key.py`).
+Run the standalone scheduled scripts with `sh script/run_cronjob.sh --env dev --path cronjob/sync_models.py` (also `cronjob/rotate_api_key.py`). `cronjob/chat_report.py` emails the chat assistant report of the **previous** month (schedule it for the 1st of each month; `chat_report.py YEAR MONTH` re-sends a given month). It only needs `DB_*` and `TARGET_CHAT_ASSISTANT_EMAILS` (see `env/.env.chat_report.example`); the mail credentials come from the `settings` table.
 
 In Docker (dev/staging/prod) the stack, workers, beat and Flower are defined in the workspace's `erp_infra/` repo, not here.
 
@@ -153,7 +154,7 @@ Name files `YYYY_MM_DD_HHMM-<rev>_<slug>.py`. Update the matching model in `serv
 
 ```bash
 sh script/run_test.sh --env dev --test all    # unit | api | e2e | all
-PYTHONPATH=. .venv/bin/python -m pytest tests/api/test_menu_management_create.py   # one file
+PYTHONPATH=. .venv/bin/python -m pytest tests/api/test_menus_create.py   # one file
 ```
 
 API and e2e tests run against the real database configured in the env file and create data through factories, so run them against a dev database, not production. Every new endpoint or payload field should come with an `api/` test (and an `e2e/` step if it joins a journey).
