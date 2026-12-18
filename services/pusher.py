@@ -62,14 +62,13 @@ def send_chat_assistant(status: Literal["success", "failed"], session_uid: str, 
         get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-response", {"s": status, "cid": chat_uid})
     except Exception:
         logging.exception(f"pusher chat broadcast failed session_uid={session_uid} chat_uid={chat_uid}")
-    if status in ("success", "failed"):
-        broadcast_token()
 
 
-def send_max_conversation_reached(session_uid: str) -> None:
-    """Tells the FE the chat holds `max_chat_messages` messages, so it can only continue via transfer knowledge."""
+def send_max_conversation_reached(session_uid: str, reached: bool = True) -> None:
+    """Tells the FE whether the chat holds `max_chat_messages` messages: `reached` true means it can only continue via
+    transfer knowledge, false (the admin raised the limit) means it can be continued again."""
     try:
-        get_pusher().trigger(f"chat-sessions-{session_uid}", "max-conversation-reached", {"reached": True})
+        get_pusher().trigger(f"chat-sessions-{session_uid}", "max-conversation-reached", {"reached": reached})
     except Exception:
         logging.exception(f"pusher max conversation failed session_uid={session_uid}")
 

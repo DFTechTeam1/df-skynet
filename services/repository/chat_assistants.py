@@ -1,7 +1,8 @@
 from typing import Any, Optional
-from sqlalchemy import and_, case, distinct, func
+from sqlalchemy import and_, case, distinct, exists, func, select
 from services.mysql.model import DfEngineAttachments, DfEngineChatAssistants, DfEngineChatReferences
 from services.repository.base import BaseRepository
+from sqlalchemy.orm import aliased
 
 
 class ChatAssistantRepository(BaseRepository):
@@ -64,3 +65,22 @@ class ChatAssistantRepository(BaseRepository):
             raise_if_null=False,
         )
         return {row["session_id"]: row for row in rows}
+
+    async def get_latest_unanswered_message_uid(self, session_id: int) -> Optional[str]:
+        """Uid of the newest user message of the chat (status 200) that no reply links to (`reply_to_id`), or None.
+        Messages older than the first linked reply in the table were answered before the link existed, so they are
+        not judged (the same rule as the chat reaper)."""
+        reply = aliased(DfEngineChatAssistants)
+        first_linked = select(func.min(DfEngineChatAssistants.reply_to_id)).scalar_subquery()
+        return await self.db.scalar(
+            select(DfEngineChatAssistants.uid)
+            .where(
+                DfEngineChatAssistants.session_id == session_id,  # type: ignore
+                DfEngineChatAssistants.role == "user",  # type: ignore
+                func.coalesce(DfEngineChatAssistants.status_code, 200) == 200,  # type: ignore
+                DfEngineChatAssistants.id >= first_linked,  # type: ignore
+                ~exists().where(reply.reply_to_id == DfEngineChatAssistants.id),  # type: ignore
+            )
+            .order_by(DfEngineChatAssistants.id.desc())  # type: ignore
+            .limit(1)
+        )

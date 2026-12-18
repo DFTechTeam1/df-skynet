@@ -105,8 +105,10 @@ async def test_lowering_the_limit_marks_over_limit_chats_dead_but_leaves_compact
     compacting, _ = make_chat_session(chat_ctx, user_id, _turns(5))
     await _set(db_session, compacting, is_compacting=True, compacting_started_at=local_time())
 
-    await ChatSessionRepository(db_session).sync_dead_sessions(4)  # 2 turns
+    newly_dead, revived = await ChatSessionRepository(db_session).sync_dead_sessions(4)  # 2 turns
 
+    assert over.uid in newly_dead and under.uid not in newly_dead and compacting.uid not in newly_dead
+    assert over.uid not in revived
     assert await _flags(db_session, over) == (True, False)
     assert await _flags(db_session, under) == (False, False)
     assert await _flags(db_session, compacting) == (False, True)  # never both; its run marks it when it lets go
@@ -137,6 +139,7 @@ async def test_saving_the_same_limit_again_does_not_touch_the_chats(
 
     async def spy(self, max_chat_messages):
         calls.append(max_chat_messages)
+        return [], []
 
     monkeypatch.setattr(ChatSessionRepository, "sync_dead_sessions", spy)
     payload = (await authed_client.call("GET", "/api/setting")).json()["data"]
@@ -154,3 +157,32 @@ async def test_saving_the_same_limit_again_does_not_touch_the_chats(
     body["chat_assistant_settings"]["max_chat_messages"] = 400
     assert (await authed_client.call("POST", "/api/setting", json=body)).status_code == 200
     assert calls == [400]
+
+
+@pytest.mark.asyncio
+async def test_the_admin_changing_the_limit_announces_only_the_chats_whose_state_flipped(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, monkeypatch
+):
+    """Pusher `max-conversation-reached`: reached=True for chats flipping alive -> dead (lower limit), reached=False for
+    chats flipping dead -> alive (higher limit); chats that do not flip, and a repeated limit, announce nothing."""
+    await chat_settings(max_chat_messages=500)
+    pushed = []
+    monkeypatch.setattr(
+        "apps.controller.admin_settings.send_max_conversation_reached",
+        lambda uid, reached: pushed.append((uid, reached)),
+    )
+    flipping, _ = make_chat_session(chat_ctx, user_id, _turns(5))
+    already_dead, _ = make_chat_session(chat_ctx, user_id, _turns(5), is_dead=True)
+    roomy, _ = make_chat_session(chat_ctx, user_id, _turns(1))
+
+    await chat_settings(max_chat_messages=10)  # 5 turns: flipping is full now
+    assert (flipping.uid, True) in pushed
+    assert not any(uid in (already_dead.uid, roomy.uid) for uid, _ in pushed)
+
+    pushed.clear()
+    await chat_settings(max_chat_messages=10)  # same limit: nothing is synced
+    assert pushed == []
+
+    await chat_settings(max_chat_messages=500)  # room again: both full chats come back, nothing turns dead
+    assert (flipping.uid, False) in pushed and (already_dead.uid, False) in pushed
+    assert all(reached is False for _, reached in pushed) and roomy.uid not in [uid for uid, _ in pushed]

@@ -11,6 +11,7 @@ THUMBNAIL = "df_engine.thumbnail"
 GENERATION_REAPER = "df_engine.generation_reaper"
 CHAT_REAPER = "df_engine.chat_reaper"
 COMPACT_REAPER = "df_engine.compact_reaper"
+TOKEN_HEARTBEAT = "df_engine.token_heartbeat"
 SEARCH_UPSERT = "df_engine.search_upsert"
 SEARCH_DELETE = "df_engine.search_delete"
 SEARCH_BACKFILL = "df_engine.search_backfill"
@@ -24,6 +25,7 @@ TASK_ROUTES = {
     GENERATION_REAPER: {"queue": "udin_uploads"},
     CHAT_REAPER: {"queue": "udin_uploads"},
     COMPACT_REAPER: {"queue": "udin_uploads"},
+    TOKEN_HEARTBEAT: {"queue": "udin_uploads"},
     SEARCH_UPSERT: {"queue": "search_sync"},
     SEARCH_DELETE: {"queue": "search_sync"},
     SEARCH_BACKFILL: {"queue": "search_sync"},
@@ -34,6 +36,7 @@ BEAT_SCHEDULE = {
     "generation-reaper-every-5-minutes": {"task": GENERATION_REAPER, "schedule": 300.0},
     "chat-reaper-every-5-minutes": {"task": CHAT_REAPER, "schedule": 300.0},
     "compact-reaper-every-30-seconds": {"task": COMPACT_REAPER, "schedule": 30.0},
+    "token-heartbeat-every-30-minutes": {"task": TOKEN_HEARTBEAT, "schedule": 1800.0},
     "search-backfill-hourly": {"task": SEARCH_BACKFILL, "schedule": 3600.0},
 }
 
@@ -49,6 +52,7 @@ celery_app = Celery(
         "services.tasks.generation_reaper",
         "services.tasks.chat_reaper",
         "services.tasks.compact_reaper",
+        "services.tasks.token_heartbeat",
         "services.tasks.search_sync",
         "services.tasks.thumbnail",
     ],

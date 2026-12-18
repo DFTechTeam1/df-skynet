@@ -873,7 +873,9 @@ class ChatAssistantsController(CoreDependencies):
         tags=["Chat Assistants"],
         response_model=Response,
     )
-    async def chat_assistants_with_session_uid_to_get_session_detail(self, session_uid: UUID = Path(...)) -> Response:
+    async def chat_assistants_with_session_uid_to_get_session_detail(
+        self, background_tasks: BackgroundTasks, session_uid: UUID = Path(...)
+    ) -> Response:
         response = Response()
         try:
             session = await self.chat_session_repo.get_chat_session(
@@ -913,6 +915,10 @@ class ChatAssistantsController(CoreDependencies):
             if session["created_by"] != self.user["user_id"] and "root" not in self.user["roles"]:  # type: ignore
                 raise AuthorizationError(message="chat_assistant_not_owner")
 
+            # A message nobody answered yet: tell the FE about the latest one (its answer may still be on its way)
+            pending_uid = await self.chat_assistant_repo.get_latest_unanswered_message_uid(session["id"])
+            if pending_uid:
+                background_tasks.add_task(send_chat_insertion, "success", str(session_uid), pending_uid)
             response.data = [ChatMessage.format(message).model_dump() for message in session["chat_assistants"]]
         except BaseError:
             raise
