@@ -38,23 +38,19 @@ def max_completion_tokens_of(top_provider: Optional[dict[str, Any]]) -> Optional
     return default_max_completion_tokens(context_length, int(top_provider.get("max_completion_tokens") or 0)) or None
 
 
-async def find_referenced_files(db: AsyncSession, session_id: int, content: str) -> list[dict[str, Any]]:
-    """The files a reply names with `<refer to uid>` that this chat already uses; a uid the model made up is ignored."""
-    uids = {uid.lower() for uid in REFER_TAG.findall(content)}
-    if not uids:
+def referenced_uids(content: str) -> list[str]:
+    """Each uid the reply names with `<refer to uid>`, once, in order of first appearance."""
+    return list(dict.fromkeys(uid.lower() for uid in REFER_TAG.findall(content)))
+
+
+async def find_missing_files(db: AsyncSession, content: str, linked_uids: set[str]) -> list[dict[str, Any]]:
+    """The files the reply names that are not linked yet. No query when it names none, or all are linked already."""
+    missing = [uid for uid in referenced_uids(content) if uid not in linked_uids]
+    if not missing:
         return []
     found = []
     for model in (DfEngineUploadFiles, DfEngineGenerationResults):
-        used_in_chat = (
-            select(DfEngineAttachments.sourceable_id)
-            .join(DfEngineChatReferences, DfEngineChatReferences.attachment_id == DfEngineAttachments.id)  # type: ignore
-            .join(DfEngineChatAssistants, DfEngineChatAssistants.id == DfEngineChatReferences.chat_id)  # type: ignore
-            .where(
-                DfEngineChatAssistants.session_id == session_id,  # type: ignore
-                DfEngineAttachments.sourceable_type == model.__name__,  # type: ignore
-            )
-        )
-        rows = await db.execute(select(model.id, model.uid).where(model.uid.in_(uids), model.id.in_(used_in_chat)))  # type: ignore
+        rows = await db.execute(select(model.id, model.uid).where(model.uid.in_(missing)))  # type: ignore
         found += [{"id": row_id, "uid": uid, "sourceable_type": model.__name__} for row_id, uid in rows.all()]
     return found
 
@@ -207,16 +203,8 @@ async def answer_chat(payload: dict[str, Any], messages: list[dict[str, Any]]) -
                 .values(status_code=status_code)
             )
 
-        # Link the message's files to the reply, plus the files the reply itself names with <refer to uid>
-        linked = {(r["id"], r["sourceable_type"]) for r in refs}
-        refs = [
-            *refs,
-            *[
-                f
-                for f in await find_referenced_files(db, payload["session_id"], content)
-                if (f["id"], f["sourceable_type"]) not in linked
-            ],
-        ]
+        # Link the message's files to the reply, plus the files it names with <refer to uid> that are still missing
+        refs = [*refs, *await find_missing_files(db, content, {r["uid"].lower() for r in refs})]
         if refs:
             attachments = [
                 DfEngineAttachments(sourceable_id=r["id"], sourceable_type=r["sourceable_type"]) for r in refs
