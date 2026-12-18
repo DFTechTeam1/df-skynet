@@ -2,19 +2,39 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from seeder import model as seeder
-from seeder.model import ASSISTANT_MODELS, pick_assistant_models
+from seeder.model import DEFAULT_MODELS, pick_default
 
 
-def _rows(*names):
-    return [SimpleNamespace(name=name) for name in names]
+def _models(*pairs):
+    return [SimpleNamespace(name=name, model_id=model_id) for name, model_id in pairs]
 
 
-def test_assistant_models_are_picked_in_preference_order_by_exact_name():
-    first, second, third = ASSISTANT_MODELS
-    assert [r.name for r in pick_assistant_models(_rows(third, second, first))] == ASSISTANT_MODELS
-    assert pick_assistant_models(_rows(third, f"{second} (batch)", second))[0].name == second
-    assert pick_assistant_models(_rows(third))[0].name == third
-    assert pick_assistant_models(_rows(f"{first} (batch)", "Google: Gemini 2.5 Flash")) == []
+def test_default_follows_list_order_not_row_order():
+    names = DEFAULT_MODELS["assistant_model"][1]
+    rows = _models(("Anthropic: Claude Haiku 5.5", "a/haiku-5.5"), ("Anthropic: Claude Sonnet 4.5", "a/sonnet-4.5"))
+    assert pick_default(rows, names).model_id == "a/sonnet-4.5"
+    assert pick_default(rows[:1], names).model_id == "a/haiku-5.5"
+
+
+def test_unknown_models_are_never_picked():
+    names = DEFAULT_MODELS["assistant_model"][1]
+    assert pick_default(_models(("OpenAI: GPT", "openai/gpt")), names) is None
+    assert pick_default([], names) is None
+
+
+def test_default_image_prefers_gemini_flash_image_then_any_gemini():
+    names = DEFAULT_MODELS["image_model"][1]
+    rows = _models(("Google: Gemini Pro", "google/gemini-pro"), ("Google: Gemini 2.5 Flash Image", "google/flash-img"))
+    assert pick_default(rows, names).model_id == "google/flash-img"
+    assert pick_default(rows[:1], names).model_id == "google/gemini-pro"
+    assert pick_default(_models(("OpenAI: GPT Image", "openai/gpt-image")), names) is None
+
+
+def test_default_video_prefers_alibaba_then_seedance():
+    names = DEFAULT_MODELS["video_model"][1]
+    rows = _models(("ByteDance: Seedance 1", "bytedance/seedance-1"), ("Alibaba: Wan 2.6", "alibaba/wan-2.6"))
+    assert pick_default(rows, names).model_id == "alibaba/wan-2.6"
+    assert pick_default(rows[:1], names).model_id == "bytedance/seedance-1"
 
 
 @pytest.mark.asyncio
@@ -46,5 +66,5 @@ async def test_an_unreachable_api_does_not_stop_the_seeder(monkeypatch):
     monkeypatch.setattr(seeder, "make_session", lambda url: Db)
     monkeypatch.setattr(seeder.logging, "warning", lambda message: sessions.append(message))
     with pytest.raises(Reached):
-        await seeder.seed(force_sync=True)
+        await seeder.seed()
     assert "sync failed" in sessions[0]

@@ -12,4 +12,10 @@ class AdminSettingsMessage:
             "setting_engine_model_must_be_text": "The assistant model must be a text model.",
             "setting_engine_model_must_be_enabled": "The assistant model must be an enabled model.",
             "setting_engine_model_must_be_available": "The assistant model must still be available from OpenRouter.",
+            "setting_image_model_must_be_image": "The image model must be an image model.",
+            "setting_image_model_must_be_enabled": "The image model must be an enabled model.",
+            "setting_image_model_must_be_available": "The image model must still be available from OpenRouter.",
+            "setting_video_model_must_be_video": "The video model must be a video model.",
+            "setting_video_model_must_be_enabled": "The video model must be an enabled model.",
+            "setting_video_model_must_be_available": "The video model must still be available from OpenRouter.",
         }

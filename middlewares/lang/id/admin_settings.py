@@ -12,4 +12,10 @@ class AdminSettingsMessage:
             "setting_engine_model_must_be_text": "Model assistant harus berupa model teks.",
             "setting_engine_model_must_be_enabled": "Model assistant harus berupa model yang aktif (enabled).",
             "setting_engine_model_must_be_available": "Model assistant harus masih tersedia dari OpenRouter.",
+            "setting_image_model_must_be_image": "Model gambar harus berupa model gambar.",
+            "setting_image_model_must_be_enabled": "Model gambar harus berupa model yang aktif (enabled).",
+            "setting_image_model_must_be_available": "Model gambar harus masih tersedia dari OpenRouter.",
+            "setting_video_model_must_be_video": "Model video harus berupa model video.",
+            "setting_video_model_must_be_enabled": "Model video harus berupa model yang aktif (enabled).",
+            "setting_video_model_must_be_available": "Model video harus masih tersedia dari OpenRouter.",
         }

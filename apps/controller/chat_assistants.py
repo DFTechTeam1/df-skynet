@@ -1049,7 +1049,7 @@ class ChatAssistantsController(CoreDependencies):
         "/chat-assistants/reports",
         summary="Email the monthly chat assistant report.",
         description=(
-            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200: `data.sent` tells whether anything was sent, and the message says why. Rate limited per user and IP; beyond the limit it answers 429."
+            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200 with the same `data` (`projects`, `people`, `sessions`; all 0 when there is nothing to report); the message says whether the email was queued and, if not, why. Rate limited per user and IP; beyond the limit it answers 429."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -1071,17 +1071,21 @@ class ChatAssistantsController(CoreDependencies):
             data = await report.collect(schema.year, schema.month)
             lang = current_lang.get()
             fmt = {"year": schema.year, "month": schema.month, "count": len(TARGET_CHAT_ASSISTANT_EMAILS)}
+            rows = summarize(data["sessions"])
+            # same shape whether or not anything is emailed; the message says what happened
+            response.data = {
+                "projects": len({r["project"] for r in rows}),
+                "people": len({r["person"] for r in rows}),
+                "sessions": len(data["sessions"]),
+            }
             if not data["sessions"]:
                 response.message = resolve_message("chat_report_no_data", lang).format(**fmt)
-                response.data = {"sent": False, "sessions": 0}
                 return response
             mail = await report.mail_settings()
             if not (mail and TARGET_CHAT_ASSISTANT_EMAILS):
                 logging.warning("chat report not sent: mail settings or TARGET_CHAT_ASSISTANT_EMAILS missing")
                 response.message = resolve_message("chat_report_not_configured", lang)
-                response.data = {"sent": False, "sessions": len(data["sessions"])}
                 return response
-            rows = summarize(data["sessions"])
             background_tasks.add_task(
                 send_report_email,
                 schema.year,
@@ -1091,12 +1095,6 @@ class ChatAssistantsController(CoreDependencies):
                 *build_report(schema.year, schema.month, data),
             )
             response.message = resolve_message("chat_report_queued", lang).format(**fmt)
-            response.data = {
-                "sent": True,
-                "projects": len({r["project"] for r in rows}),
-                "people": len({r["person"] for r in rows}),
-                "sessions": len(data["sessions"]),
-            }
         except BaseError:
             raise
         except Exception:

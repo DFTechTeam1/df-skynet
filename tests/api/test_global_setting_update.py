@@ -1,6 +1,8 @@
 import pytest
 from uuid import uuid4
 from middlewares.lang import resolve_message
+from services.mysql import query
+from services.mysql.model import DfEngineModelOptions
 from services.mysql.factory.df_engine_model_options import DfEngineModelOptionsFactory
 from tests.helpers import clear_setting_state
 
@@ -320,3 +322,46 @@ async def test_update_guardrail_has_no_threshold(authed_client, db_session):
         {"type": "nfsw", "instruction": "x"},
         {"type": "image_generation", "instruction": "y"},
     ]
+
+
+async def main_flags(db, *ids):
+    await db.commit()  # end the read snapshot so the request's changes are visible
+    rows = await query(db=db, table=DfEngineModelOptions, filters=(DfEngineModelOptions.id.in_(ids),))  # type: ignore
+    return [r.is_main for r in sorted(rows, key=lambda r: ids.index(r.id))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, kind", [("image_model", "image"), ("video_model", "video")])
+async def test_update_media_model_becomes_the_main_one_of_its_kind(authed_client, db_session, field, kind):
+    """200 OK; the saved image/video model is is_main and the previous main of that kind is demoted."""
+    await clear_setting_state(db_session)
+    old = DfEngineModelOptionsFactory.create(type=kind, is_available=True, is_enabled=True, is_main=True)
+    new = DfEngineModelOptionsFactory.create(type=kind, is_available=True, is_enabled=True, is_main=False)
+
+    resp = await authed_client.call("POST", URL, json={field: new.uid})
+    assert resp.status_code == 200
+    assert resp.json()["data"][field]["uid"] == new.uid
+    assert await main_flags(db_session, old.id, new.id) == [False, True]
+
+    resp = await authed_client.call("POST", URL, json={field: None})
+    assert resp.json()["data"][field] is None
+    assert await main_flags(db_session, new.id) == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, kind, wrong", [("image_model", "image", "video"), ("video_model", "video", "text")])
+async def test_update_media_model_rejects_wrong_type_disabled_unavailable(
+    authed_client, db_session, field, kind, wrong
+):
+    """422 per case: wrong type, not enabled, not available."""
+    await clear_setting_state(db_session)
+    cases = {
+        f"setting_{kind}_model_must_be_{kind}": dict(type=wrong, is_enabled=True, is_available=True),
+        f"setting_{kind}_model_must_be_enabled": dict(type=kind, is_enabled=False, is_available=True),
+        f"setting_{kind}_model_must_be_available": dict(type=kind, is_enabled=True, is_available=False),
+    }
+    for message, attrs in cases.items():
+        model = DfEngineModelOptionsFactory.create(is_main=False, **attrs)
+        resp = await authed_client.call("POST", URL, json={field: model.uid}, raise_for_status=False)
+        assert resp.status_code == 422
+        assert resp.json()["message"] == resolve_message(message, "en")
