@@ -160,6 +160,52 @@ async def test_the_files_of_the_message_are_linked_to_the_reply(run):
     assert types.count(DfEngineAttachments) == 1 and types.count(DfEngineChatReferences) == 1
 
 
+class RowsDb:
+    """Answers the file lookups of `find_missing_files` and remembers every uid it was asked for."""
+
+    def __init__(self, files):
+        self.files, self.asked = files, []
+
+    async def execute(self, statement):
+        asked = list(statement.compile().params.values())[0]
+        self.asked.append(asked)
+        table = str(statement.get_final_froms()[0])
+        return SimpleNamespace(all=lambda: [(i, u) for t, i, u in self.files if t == table and u in asked])
+
+
+UPLOAD, RESULT = "df_engine_upload_files", "df_engine_generation_results"
+A, B, C = ("11111111-1111-1111-1111-11111111111%d" % n for n in (1, 2, 3))
+
+
+@pytest.mark.asyncio
+async def test_only_the_uids_missing_from_the_linked_files_are_looked_up():
+    db = RowsDb([(UPLOAD, 7, A), (RESULT, 9, B)])
+    content = f"<refer to {A.upper()}> <refer to {B}> <refer to {B}> <refer to {C}>"
+    found = await worker.find_missing_files(db, content, {A})
+    assert found == [{"id": 9, "uid": B, "sourceable_type": "DfEngineGenerationResults"}]
+    assert all(set(asked) == {B, C} for asked in db.asked)  # A is linked: not asked again
+
+
+@pytest.mark.asyncio
+async def test_no_query_when_there_is_no_tag_or_every_tag_is_linked():
+    db = RowsDb([])
+    assert await worker.find_missing_files(db, "no tags here", set()) == []
+    assert await worker.find_missing_files(db, f"<refer to {A}> <refer to {A}>", {A}) == []
+    assert db.asked == []
+
+
+@pytest.mark.asyncio
+async def test_the_files_a_reply_names_are_linked_after_the_messages_own(run, monkeypatch):
+    async def missing(db, content, linked_uids):
+        assert content == f"image1 = <refer to {B}>" and linked_uids == {"u7"}
+        return [{"uid": B, "id": 9, "sourceable_type": "DfEngineGenerationResults"}]
+
+    monkeypatch.setattr(worker, "find_missing_files", missing)
+    out = await run(_reply(content=f"image1 = <refer to {B}>"), attachments=FILES)
+    linked = [(r.sourceable_id, r.sourceable_type) for r in out.db.added if isinstance(r, DfEngineAttachments)]
+    assert linked == [(7, "DfEngineUploadFiles"), (9, "DfEngineGenerationResults")]
+
+
 @pytest.mark.asyncio
 async def test_an_unreadable_reply_is_marked_failed(run):
     out = await run("not json at all", attachments=FILES)
