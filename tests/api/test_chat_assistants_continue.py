@@ -381,23 +381,28 @@ async def test_failed_turns_do_not_count_so_the_user_can_resend(
 
 @pytest.mark.asyncio
 async def test_a_chat_that_is_full_but_never_marked_dead_is_marked_when_it_refuses(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
 ):
+    reached = []
+    monkeypatch.setattr("services.chat_continue.send_max_conversation_reached", reached.append)
     await chat_settings(max_chat_messages=4)
     session, _ = make_chat_session(chat_ctx, user_id, _turns(2))
     assert await _is_dead(db_session, session) is False
     resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
     assert resp.status_code == 422 and await _is_dead(db_session, session) is True
+    assert reached == [session.uid]  # only this chat is told it is full, at the moment it refuses
 
 
 @pytest.mark.asyncio
 async def test_a_chat_that_is_dead_because_it_is_full_says_so_not_that_its_summary_failed(
-    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
 ):
+    reached = []
+    monkeypatch.setattr("services.chat_continue.send_max_conversation_reached", reached.append)
     await chat_settings(max_chat_messages=4)
     session, _ = make_chat_session(chat_ctx, user_id, _turns(2), is_dead=True)
     resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
-    assert resp.status_code == 422
+    assert resp.status_code == 422 and reached == [session.uid]
     assert resp.json()["message"] == resolve_message("chat_assistant_limit_reached", "en").format(max=4)
 
 

@@ -27,7 +27,7 @@ from services.chat_report import ChatReportService, build_report, send_report_em
 from apps.secret import TARGET_CHAT_ASSISTANT_EMAILS
 from middlewares.lang import resolve_message
 from services.chat_transfer import TransferKnowledgeService
-from services.pusher import send_chat_insertion
+from services.pusher import send_chat_insertion, send_max_conversation_reached
 from services.chat_limits import count_successful, is_dead_by_compaction, max_turns
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
 from services.rmq.handlers.compact_bubble import mark_session_dead
@@ -1324,6 +1324,7 @@ class ChatAssistantsController(CoreDependencies):
             if session["is_dead"] or count_successful(history_rows, "user") >= max_turns(max_chat_messages):
                 logging.warning(f"{log_prefix} message limit reached: max_chat_messages={max_chat_messages}")
                 await mark_session_dead(self.db, session["id"])
+                send_max_conversation_reached(str(session_uid))
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
 
             # Load project with its PICs, their main API keys, and approved transfers

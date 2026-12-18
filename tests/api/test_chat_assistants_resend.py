@@ -127,9 +127,12 @@ async def test_resend_on_a_dead_chat_is_422_whatever_its_wait(
 
 @pytest.mark.asyncio
 async def test_resend_on_a_chat_that_is_dead_because_it_is_full_says_the_chat_is_full(
-    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
 ):
     from middlewares.lang import resolve_message
+
+    reached = []
+    monkeypatch.setattr("apps.controller.chat_assistants.send_max_conversation_reached", reached.append)
 
     await chat_settings(max_chat_messages=2)
     session, rows = make_chat_session(
@@ -145,6 +148,7 @@ async def test_resend_on_a_chat_that_is_dead_because_it_is_full_says_the_chat_is
     resp = await _resend_while(db_session, session, [rows[2]], authed_client, is_dead=True)
     assert resp.status_code == 422 and chat_calls.events == []
     assert resp.json()["message"] == resolve_message("chat_assistant_limit_reached", "en").format(max=2)
+    assert reached == [session.uid]
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,7 @@ import json
 import traceback
 from uuid import UUID
 from typing import Any, Optional
-from fastapi import BackgroundTasks, status, Query, Request, Path
+from fastapi import status, Query, Request, Path
 from fastapi_controller import controller
 from sqlalchemy import func
 from sqlalchemy.orm import selectinload, load_only
@@ -31,7 +31,6 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_model_options import ModelUsageTypes
 from services.redis import get_json, set_json, delete_pattern
-from services.pusher import send_max_conversation_reached
 from services.repository.chat_sessions import ChatSessionRepository
 
 
@@ -180,7 +179,6 @@ class AdminSettingsController(CoreDependencies):
         self,
         schema: AdminGlobalSettingPayload,
         request: Request,
-        background_tasks: BackgroundTasks,
     ) -> Response:
         response = Response()
         try:
@@ -312,12 +310,7 @@ class AdminSettingsController(CoreDependencies):
             new_max = incoming["chat_assistant_settings"]["max_chat_messages"]
             if previous_max != new_max:
                 # Chats that were full may have room now (or the other way round): update them right away
-                # and tell the chats whose state flipped: full now (alive -> dead) or with room again (dead -> alive)
-                turned_dead, turned_alive = await ChatSessionRepository(self.db).sync_dead_sessions(new_max)
-                for session_uid in turned_dead:
-                    background_tasks.add_task(send_max_conversation_reached, session_uid, True)
-                for session_uid in turned_alive:
-                    background_tasks.add_task(send_max_conversation_reached, session_uid, False)
+                await ChatSessionRepository(self.db).sync_dead_sessions(new_max)
 
             changed = bool(previous) and previous != incoming
             if changed:

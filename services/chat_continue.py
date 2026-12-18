@@ -30,7 +30,7 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generations import GenerationKinds, DfEngineGenerations
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
-from services.pusher import send_chat_insertion
+from services.pusher import send_chat_insertion, send_max_conversation_reached
 from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_sessions import ChatSessionRepository
 from services.repository.generation_results import GenerationResultRepository
@@ -171,6 +171,7 @@ class ContinueChatService:
         if session["is_dead"]:
             if not is_dead_by_compaction(session["compact_fail_count"]):
                 logging.warning(f"{self.log_prefix} chat is full")
+                send_max_conversation_reached(str(self.session_uid))
                 raise DataValidationError(
                     message="chat_assistant_limit_reached",
                     context={"max": chat_assistant_settings["max_chat_messages"]},
@@ -238,6 +239,7 @@ class ContinueChatService:
                 f"{self.log_prefix} message limit reached: {total_turns}/{max_turns(max_chat_messages)} turns"
             )
             await mark_session_dead(self.db, session["id"])
+            send_max_conversation_reached(str(self.session_uid))
             raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
 
     def _guardrails_for_chat(self, prompt_guardrails: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
