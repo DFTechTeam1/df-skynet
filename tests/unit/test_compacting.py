@@ -54,9 +54,9 @@ from services.compacting import check_transfer_allowed
 @pytest.mark.parametrize(
     "args, message",
     [
-        ((19, 20, False, False), "chat_assistant_transfer_not_ready"),
-        ((20, 20, False, True), "chat_assistant_compacting_in_progress"),
-        ((5, 20, True, True), "chat_assistant_compacting_in_progress"),
+        ((False, False), "chat_assistant_transfer_not_ready"),
+        ((False, True), "chat_assistant_transfer_not_ready"),
+        ((True, True), "chat_assistant_compacting_in_progress"),
     ],
 )
 def test_transfer_guard_blocks(args, message):
@@ -65,15 +65,8 @@ def test_transfer_guard_blocks(args, message):
     assert exc.value.message == message
 
 
-@pytest.mark.parametrize("total, is_dead", [(20, False), (5, True), (20, True)])
-def test_transfer_guard_allows_a_full_or_dead_idle_chat(total, is_dead):
-    check_transfer_allowed(total, 20, is_dead, False)
-
-
-def test_transfer_guard_refuses_a_chat_that_is_neither_full_nor_dead_even_if_it_is_only_locked():
-    with pytest.raises(DataValidationError) as exc:
-        check_transfer_allowed(5, 20, False, False)  # locked by failed compactions but not dead: it waits for its retry
-    assert exc.value.message == "chat_assistant_transfer_not_ready"
+def test_transfer_guard_allows_only_a_dead_idle_chat():
+    check_transfer_allowed(True, False)
 
 
 import asyncio
@@ -152,13 +145,23 @@ def test_claim_loses_when_another_run_holds_the_chat_or_it_is_waiting_out_a_fail
     assert asyncio.run(compact_bubble.claim_compacting(_Db(rowcount=0), 1)) is None
 
 
-def test_the_transfer_claim_ignores_the_wait_after_a_failure():
+def test_a_dead_chat_is_never_claimed_so_the_two_flags_are_never_both_true():
+    from sqlalchemy.dialects import mysql
+
+    db = _Db(rowcount=0)
+    assert asyncio.run(compact_bubble.claim_compacting(db, 1)) is None
+    where = str(db.statements[0].compile(dialect=mysql.dialect())).split("WHERE")[1]
+    assert "is_dead" in where and "is_compacting" in where
+
+
+def test_marking_dead_waits_while_a_compaction_holds_the_chat():
     from sqlalchemy.dialects import mysql
 
     db = _Db(rowcount=1)
-    assert asyncio.run(compact_bubble.claim_compacting(db, 1, transfer=True)) is not None
-    where = str(db.statements[0].compile(dialect=mysql.dialect())).split("WHERE")[1]
-    assert "is_compacting" in where and "compact_next_attempt_at" not in where and "is_dead" not in where
+    assert asyncio.run(compact_bubble.mark_session_dead(db, 1)) is True
+    sql = str(db.statements[0].compile(dialect=mysql.dialect()))
+    assert sql.startswith("UPDATE") and "is_dead" in sql.split("WHERE")[0] and "is_compacting" in sql.split("WHERE")[1]
+    assert asyncio.run(compact_bubble.mark_session_dead(_Db(rowcount=0), 1)) is False
 
 
 def _release(ok, fail_count=0, started_at=None):
@@ -233,7 +236,7 @@ from services.rmq.handlers import compact_queue
 
 def test_the_two_consumers_have_their_own_queue_and_prefetch():
     assert consumer.CONSUMERS["chat"][0] == "chat_assistant_queue"
-    assert consumer.CONSUMERS["chat"][2] == 5
+    assert consumer.CONSUMERS["chat"][2] == 7
     assert consumer.CONSUMERS["compact"][0] == "chat_compact_queue"
     assert consumer.CONSUMERS["compact"][2] == 3
 
@@ -341,6 +344,7 @@ def test_the_chat_is_released_even_when_the_run_fails(monkeypatch):
     monkeypatch.setattr(compact_queue, "claim_compacting", taken)
     monkeypatch.setattr(compact_queue, "plan_compact", plan)
     monkeypatch.setattr(compact_queue, "release_compacting", release)
+    monkeypatch.setattr(compact_queue, "mark_dead_if_full", AsyncMock(return_value=False))
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     asyncio.run(compact_queue.compact_if_needed({"session_id": 1}, 5, "POST"))
     assert calls == [("release", False, STARTED)]  # a run that raises counts as a failed compaction
@@ -816,13 +820,99 @@ def test_session_reports_the_flags_and_the_actions_that_follow_them():
     assert busy_and_dead.action.can_transfer_knowledge is False  # never while a run is going
 
 
-def test_a_full_chat_can_be_transferred_and_a_full_attachment_list_only_blocks_files():
+def test_a_dead_chat_can_be_transferred_and_a_full_attachment_list_only_blocks_files():
     from schemas.format.chat_assistants import ChatSession
     from schemas.payload.admin_settings import ChatAssistantSettings
 
     base = {"uid": "u", "topic": "t", "created_at": local_time()}
     settings = ChatAssistantSettings(max_chat_messages=2, max_unique_attachments=1)
-    full = ChatSession.format({**base, "total_messages": 2}, settings)
+    full = ChatSession.format({**base, "total_messages": 2, "is_dead": True}, settings)  # a full chat is marked dead
     files_full = ChatSession.format({**base, "total_unique_attachments": 1, "total_messages": 1}, settings)
-    assert full.action.can_transfer_knowledge is True and full.action.can_send_attachment is True
+    assert full.action.can_transfer_knowledge is True and full.action.can_send_attachment is False
+    assert ChatSession.format({**base, "total_messages": 2}, settings).action.can_transfer_knowledge is False
     assert files_full.action.can_send_attachment is False and files_full.action.can_transfer_knowledge is False
+
+
+def _dispatch(monkeypatch, reply_id, full):
+    pushes, queued = [], []
+
+    async def not_answered(chat_id):
+        return False
+
+    async def answer(payload):
+        return reply_id
+
+    async def is_full(session_id):
+        return full
+
+    async def queue(payload, reply):
+        queued.append(reply)
+
+    monkeypatch.setattr(consumer, "already_answered", not_answered)
+    monkeypatch.setattr(consumer, "run_chat_assistant", answer)
+    monkeypatch.setattr(consumer, "is_chat_full", is_full)
+    monkeypatch.setattr(consumer, "queue_post_compact", queue)
+    monkeypatch.setattr(consumer, "send_max_conversation_reached", lambda uid: pushes.append(uid))
+    asyncio.run(consumer.dispatch_chat({"chat_id": 5, "session_id": 1, "session_uid": "s", "chat_assistants": ["y"]}))
+    return pushes, queued
+
+
+def test_the_last_allowed_reply_tells_the_fe_and_queues_no_post_compaction(monkeypatch):
+    assert _dispatch(monkeypatch, reply_id=9, full=True) == (["s"], [])
+
+
+def test_a_reply_with_room_left_queues_its_post_compaction(monkeypatch):
+    assert _dispatch(monkeypatch, reply_id=9, full=False) == ([], [9])
+
+
+def test_a_failed_answer_checks_nothing_and_queues_nothing(monkeypatch):
+    assert _dispatch(monkeypatch, reply_id=None, full=True) == ([], [])
+
+
+def test_is_chat_full_marks_through_its_own_session(monkeypatch):
+    class FakeSession:
+        async def __aenter__(self):
+            return "db"
+
+        async def __aexit__(self, *args):
+            return None
+
+    seen = []
+
+    async def mark(db, session_id):
+        seen.append((db, session_id))
+        return True
+
+    monkeypatch.setattr(consumer, "make_session", lambda url: lambda: FakeSession())
+    monkeypatch.setattr(consumer, "mark_dead_if_full", mark)
+    assert asyncio.run(consumer.is_chat_full(3)) is True and seen == [("db", 3)]
+
+
+def test_the_transfer_lock_is_taken_once_and_freed(monkeypatch):
+    from services.rmq.handlers import transfer_knowledge
+
+    held, freed = set(), []
+
+    class FakeRedis:
+        async def set(self, key, value, nx, ex):
+            if key in held:
+                return None
+            held.add(key)
+            return True
+
+        async def delete(self, key):
+            held.discard(key)
+            freed.append(key)
+
+    monkeypatch.setattr(transfer_knowledge, "redis_client", lambda: FakeRedis())
+
+    async def go():
+        async with transfer_knowledge.transfer_lock(7):
+            with pytest.raises(transfer_knowledge.TransferFailed) as busy:
+                async with transfer_knowledge.transfer_lock(7):
+                    pass  # pragma: no cover
+            assert busy.value.message == "chat_assistant_compacting_in_progress"
+            assert held == {"chat:transfer:7"}
+        assert held == set() and freed == ["chat:transfer:7"]
+
+    asyncio.run(go())

@@ -231,6 +231,7 @@ async def test_a_failed_model_call_creates_nothing_and_tells_the_user_why(
     assert fakes.progress == [("on_progress", session.uid, 0), ("failed", session.uid, 100)]
     old = await _state(db_session, session)
     assert old.is_compacting is False and old.compact_fail_count == 0  # a failed transfer is not a failed compaction
+    assert old.is_dead is False  # and it never changes the chat's flags
 
 
 @pytest.mark.asyncio
@@ -250,33 +251,46 @@ async def test_a_chat_with_nothing_to_transfer_says_so(
 async def test_a_second_transfer_for_a_chat_that_is_busy_only_reports_the_error(
     monkeypatch, db_session, chat_ctx, chat_settings, user_id, fakes
 ):
-    from sqlalchemy import update
-    from utils import local_time
+    from services.redis import client as redis_client
+    from static.variables.chat_assistant import TRANSFER_LOCK_KEY
 
     model = await chat_settings()
-    session, rows = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
+    session, rows = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")], is_dead=True)
     _plan(monkeypatch, model, [_rows(rows[0].id)])
-    started = local_time().replace(microsecond=0)
-    await db_session.execute(
-        update(DfEngineChatSessions)
-        .where(DfEngineChatSessions.id == session.id)
-        .values(is_compacting=True, compacting_started_at=started)
-    )  # type: ignore
-    await db_session.commit()
+    key = TRANSFER_LOCK_KEY.format(session_id=session.id)
+    await redis_client().set(key, "1", ex=60)  # a transfer of this chat is running
     before = await _sessions_of(db_session, user_id)
+    try:
+        await transfer_knowledge.compact_transfer(_payload(session, rows, user_id))
 
-    await transfer_knowledge.compact_transfer(_payload(session, rows, user_id))
-
-    assert fakes.new == [] and fakes.calls == [] and await _sessions_of(db_session, user_id) == before
-    assert fakes.errors[0][1] == resolve_message("chat_assistant_compacting_in_progress", "en")
-    old = await _state(db_session, session)
-    assert (
-        old.is_compacting is True and old.compacting_started_at == started
-    )  # the run that holds the chat is untouched
+        assert fakes.new == [] and fakes.calls == [] and await _sessions_of(db_session, user_id) == before
+        assert fakes.errors[0][1] == resolve_message("chat_assistant_compacting_in_progress", "en")
+        assert await redis_client().exists(key)  # the running transfer's lock is untouched
+    finally:
+        await redis_client().delete(key)
 
 
 @pytest.mark.asyncio
-async def test_a_transfer_may_claim_a_locked_chat_and_a_success_unlocks_it(
+async def test_the_transfer_lock_is_freed_when_the_transfer_ends_either_way(
+    monkeypatch, db_session, chat_ctx, chat_settings, user_id, fakes
+):
+    from services.redis import client as redis_client
+    from static.variables.chat_assistant import TRANSFER_LOCK_KEY
+
+    model = await chat_settings()
+    session, rows = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")], is_dead=True)
+    key = TRANSFER_LOCK_KEY.format(session_id=session.id)
+    _plan(monkeypatch, model, [_rows(rows[0].id, rows[1].id)])
+    await transfer_knowledge.compact_transfer(_payload(session, rows, user_id))
+    assert len(fakes.new) == 1 and not await redis_client().exists(key)
+
+    fakes.fail_call = True
+    await transfer_knowledge.compact_transfer(_payload(session, rows, user_id))
+    assert len(fakes.errors) == 1 and not await redis_client().exists(key)
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_works_on_a_locked_chat_and_a_success_unlocks_it(
     monkeypatch, db_session, chat_ctx, chat_settings, user_id, fakes
 ):
     from datetime import timedelta

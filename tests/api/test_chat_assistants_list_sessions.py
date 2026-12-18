@@ -34,18 +34,20 @@ async def test_list_returns_own_sessions_and_filters_by_topic_and_archive(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_messages,can_transfer", [(500, False), (2, True)])
+@pytest.mark.parametrize("is_dead,can_transfer", [(False, False), (True, True)])
 async def test_list_reports_attachment_and_transfer_flags(
-    authed_client, chat_ctx, chat_settings, user_id, max_messages, can_transfer
+    authed_client, chat_ctx, chat_settings, user_id, is_dead, can_transfer
 ):
-    await chat_settings(max_chat_messages=max_messages)
-    session, rows = make_chat_session(chat_ctx, user_id, [("system", "s"), ("user", "hi"), ("assistant", "yo")])
+    await chat_settings(max_chat_messages=500)
+    session, rows = make_chat_session(
+        chat_ctx, user_id, [("system", "s"), ("user", "hi"), ("assistant", "yo")], is_dead=is_dead
+    )
     attach_upload(rows[1], user_id, chat_ctx.project_id)
     attach_upload(rows[2], user_id, chat_ctx.project_id)
 
     data = (await authed_client.call("GET", _url(chat_ctx, f"?topic={session.topic}"))).json()["data"]
     [item] = data["paginated"]
-    assert item["action"]["can_send_attachment"] is True
+    assert item["action"]["can_send_attachment"] is not is_dead  # a dead chat takes no file
     assert item["action"]["can_transfer_knowledge"] is can_transfer
 
 

@@ -143,14 +143,16 @@ from services.mysql.factory.df_engine_chat_assistants import DfEngineChatAssista
 from services.mysql.factory.df_engine_chat_sessions import DfEngineChatSessionsFactory  # noqa: E402
 
 
-def make_chat_session(ctx, created_by, messages, archieved=False):
+def make_chat_session(ctx, created_by, messages, archieved=False, **session_fields):
     """A chat session on `ctx` (menu/project) holding `messages`: `(role, content[, extra])` tuples where
-    `extra` may set `has_generation_prompt` / `will_generate_prompt` / `status_code`. Returns `(session, rows)`."""
+    `extra` may set `has_generation_prompt` / `will_generate_prompt` / `status_code`. `session_fields` set columns of the
+    session itself (e.g. `is_dead=True`). Returns `(session, rows)`."""
     session = DfEngineChatSessionsFactory.create(
         menu_id=ctx.menu_id,
         project_id=ctx.project_id,
         created_by=int(created_by),
         archieved_at=datetime.now() if archieved else None,
+        **session_fields,
     )
     rows = [
         DfEngineChatAssistantsFactory.create(

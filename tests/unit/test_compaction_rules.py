@@ -143,7 +143,13 @@ def _queue(monkeypatch, plan=None, run=None, release_returns=False, claim=STARTE
     monkeypatch.setattr(compact_queue, "claim_compacting", claim_)
     monkeypatch.setattr(compact_queue, "plan_compact", plan_)
     monkeypatch.setattr(compact_queue, "release_compacting", release)
+
+    async def mark_dead(db, session_id):
+        calls.append(("dead check", session_id))
+        return False
+
     monkeypatch.setattr(compact_queue, "alert_locked", alert)
+    monkeypatch.setattr(compact_queue, "mark_dead_if_full", mark_dead)
     monkeypatch.setattr(compact_queue, "make_session", lambda url: lambda: FakeSession())
     monkeypatch.setattr(chunk_compact, "compacting_heartbeat", _beat(calls))
     if run is not None:
@@ -158,13 +164,13 @@ def test_a_run_is_covered_by_the_heartbeat_and_released_with_its_start_time(monk
 
     calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=run)
     asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "POST"))
-    assert calls == [("beat on", 4), ("beat off", 4), ("release", True, STARTED)]
+    assert calls == [("beat on", 4), ("beat off", 4), ("release", True, STARTED), ("dead check", 4)]
 
 
 def test_nothing_to_compact_releases_neutrally_without_a_heartbeat(monkeypatch):
     calls = _queue(monkeypatch, plan=None)
     asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "POST"))
-    assert calls == [("release", None, STARTED)]
+    assert calls == [("release", None, STARTED), ("dead check", 4)]  # the last reply may have landed meanwhile
 
 
 def test_a_slow_run_is_never_cancelled_whatever_its_type(monkeypatch):
@@ -177,7 +183,7 @@ def test_a_slow_run_is_never_cancelled_whatever_its_type(monkeypatch):
     for kind in ("PRE", "POST"):
         calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=slow)
         asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, kind))
-        assert calls[-1] == ("release", True, STARTED)
+        assert calls[-2] == ("release", True, STARTED)
 
 
 def test_a_call_that_hits_the_caller_timeout_counts_as_a_failed_run(monkeypatch):
@@ -188,7 +194,7 @@ def test_a_call_that_hits_the_caller_timeout_counts_as_a_failed_run(monkeypatch)
 
     calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=times_out)
     asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "PRE"))
-    assert calls[-1] == ("release", False, STARTED)  # the run failed: +1 and a wait, or dead on the last retry
+    assert calls[-2] == ("release", False, STARTED)  # the run failed: +1 and a wait, or dead on the last retry
 
 
 def test_run_plan_has_no_time_limit_parameter():
@@ -203,7 +209,7 @@ def test_a_failure_that_uses_up_the_last_retry_raises_the_lock_alert(monkeypatch
 
     calls = _queue(monkeypatch, plan=SimpleNamespace(chunks=[["r"]]), run=run, release_returns=True)
     asyncio.run(compact_queue.compact_if_needed({"session_id": 4, "session_uid": "u", "user_id": 1}, 9, "POST"))
-    assert calls[-2:] == [("release", False, STARTED), ("alert", 4)]
+    assert calls[-3:] == [("release", False, STARTED), ("alert", 4), ("dead check", 4)]
 
 
 def test_several_chunks_run_as_a_loop_and_one_chunk_as_a_single_call(monkeypatch):

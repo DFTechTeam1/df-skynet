@@ -50,10 +50,8 @@ class ChatSession(TimezoneMeta):
         # A dead chat takes no message, so no file either; a full attachment limit only blocks uploads, the user can
         # keep chatting
         session.action.can_send_attachment = not attachments_full and not session.is_dead
-        # Transfer needs a chat that cannot go on (full or dead) and is not being compacted: the transfer endpoint's rule
-        session.action.can_transfer_knowledge = (
-            result.get("total_messages", 0) >= settings.max_chat_messages or session.is_dead
-        ) and not session.is_compacting
+        # Transfer needs a dead chat (it is marked dead once full) that is not being compacted: the endpoint's rule
+        session.action.can_transfer_knowledge = session.is_dead and not session.is_compacting
         session.action.can_set_archieve = result.get("archieved_at") is None
         return session
 

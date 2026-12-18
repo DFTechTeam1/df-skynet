@@ -28,7 +28,9 @@ from apps.secret import TARGET_CHAT_ASSISTANT_EMAILS
 from middlewares.lang import resolve_message
 from services.chat_transfer import TransferKnowledgeService
 from services.pusher import send_chat_insertion
+from services.chat_limits import count_successful, is_dead_by_compaction, max_turns
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
+from services.rmq.handlers.compact_bubble import mark_session_dead
 from services.rmq.publisher import publish_message
 from static.variables.chat_assistant import (
     PROMPT_VALIDATION_INSTRUCTION,
@@ -1047,7 +1049,7 @@ class ChatAssistantsController(CoreDependencies):
         "/chat-assistants/reports",
         summary="Email the monthly chat assistant report.",
         description=(
-            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200: `data.sent` tells whether anything was sent, and the message says why. Rate limited per user and IP; beyond the limit it answers 429."
+            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200 with the same `data` (`projects`, `people`, `sessions`; all 0 when there is nothing to report); the message says whether the email was queued and, if not, why. Rate limited per user and IP; beyond the limit it answers 429."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -1069,17 +1071,21 @@ class ChatAssistantsController(CoreDependencies):
             data = await report.collect(schema.year, schema.month)
             lang = current_lang.get()
             fmt = {"year": schema.year, "month": schema.month, "count": len(TARGET_CHAT_ASSISTANT_EMAILS)}
+            rows = summarize(data["sessions"])
+            # same shape whether or not anything is emailed; the message says what happened
+            response.data = {
+                "projects": len({r["project"] for r in rows}),
+                "people": len({r["person"] for r in rows}),
+                "sessions": len(data["sessions"]),
+            }
             if not data["sessions"]:
                 response.message = resolve_message("chat_report_no_data", lang).format(**fmt)
-                response.data = {"sent": False, "sessions": 0}
                 return response
             mail = await report.mail_settings()
             if not (mail and TARGET_CHAT_ASSISTANT_EMAILS):
                 logging.warning("chat report not sent: mail settings or TARGET_CHAT_ASSISTANT_EMAILS missing")
                 response.message = resolve_message("chat_report_not_configured", lang)
-                response.data = {"sent": False, "sessions": len(data["sessions"])}
                 return response
-            rows = summarize(data["sessions"])
             background_tasks.add_task(
                 send_report_email,
                 schema.year,
@@ -1089,12 +1095,6 @@ class ChatAssistantsController(CoreDependencies):
                 *build_report(schema.year, schema.month, data),
             )
             response.message = resolve_message("chat_report_queued", lang).format(**fmt)
-            response.data = {
-                "sent": True,
-                "projects": len({r["project"] for r in rows}),
-                "people": len({r["person"] for r in rows}),
-                "sessions": len(data["sessions"]),
-            }
         except BaseError:
             raise
         except Exception:
@@ -1260,8 +1260,9 @@ class ChatAssistantsController(CoreDependencies):
             if session["is_compacting"]:
                 logging.warning(f"{log_prefix} chat is being compacted")
                 raise DataValidationError(message="chat_assistant_compacting_in_progress")
-            # Dead: the last compaction retry failed, the chat can no longer be continued
-            if session["is_dead"]:
+            # Dead: the last compaction retry failed, the chat can no longer be continued (a chat that is dead because
+            # it is full gets the limit message below)
+            if session["is_dead"] and is_dead_by_compaction(session["compact_fail_count"]):
                 logging.warning(f"{log_prefix} chat is dead after failed compactions")
                 raise DataValidationError(message="chat_assistant_dead")
             # Locked: the compaction retries are used up and the wait after the last one is still running
@@ -1311,14 +1312,12 @@ class ChatAssistantsController(CoreDependencies):
                 logging.warning(f"{log_prefix} chat_assistant_settings is not configured in admin settings")
                 raise DataValidationError(message="chat_assistant_settings_not_configured")
 
-            # A chat holds a limited number of successful messages (the user's and the assistant's; failed ones and
-            # system prompts are not counted)
+            # A chat holds `max_turns` successful user messages, each with its reply (failed ones and system prompts
+            # are not counted). A chat that is full but was never marked dead is marked now, so it can be transferred.
             max_chat_messages = chat_assistant_settings["max_chat_messages"]
-            total_messages = sum(
-                1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
-            )
-            if total_messages >= max_chat_messages:
-                logging.warning(f"{log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
+            if session["is_dead"] or count_successful(history_rows, "user") >= max_turns(max_chat_messages):
+                logging.warning(f"{log_prefix} message limit reached: max_chat_messages={max_chat_messages}")
+                await mark_session_dead(self.db, session["id"])
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
 
             # Load project with its PICs, their main API keys, and approved transfers

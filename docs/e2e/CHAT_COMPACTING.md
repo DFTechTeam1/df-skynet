@@ -16,7 +16,7 @@ Read the diagrams top to bottom. Each one covers a single step.
 | **Failure streak** | `compact_fail_count`: failed compactions in a row, 3 at most. Any successful chunk resets it to 0. |
 | **Wait** | After a failed run `compact_next_attempt_at = compacting_started_at + N hours`, N = the streak (1h, 2h, 3h). Until then no run compacts the chat. |
 | **Locked** | The streak is 3 and the wait after the last failure is still running. The chat takes no message; when the wait is over the next message retries once. |
-| **Dead** | `is_dead = 1`: the last retry (the chat already had 3 failures in a row) failed. For good: the chat takes no message and is never compacted automatically; only transfer knowledge or a new session are left. A successful transfer resets the streak but never `is_dead`. |
+| **Dead** | `is_dead = 1`, for one of two reasons. (1) The last retry (the chat already had 3 failures in a row) failed: for good. (2) The chat is **full**: its last allowed reply was saved (section 2b). Either way the chat takes no message and is never compacted automatically; only transfer knowledge or a new session are left. A successful transfer resets the streak but never `is_dead`. `is_dead` and `is_compacting` are never both true. |
 | **Heartbeat** | A running compaction keeps the Redis key `chat:compacting:{session_id}` alive (30 second lifetime, refreshed every 10 seconds). The compact reaper frees `is_compacting` for a chat whose key is gone. |
 
 How the chat keeps working when a compaction fails, a worker dies or the containers restart: see [CHAT_RELIABILITY.md](CHAT_RELIABILITY.md).
@@ -82,13 +82,21 @@ flowchart TD
 
 While a chat is being compacted, a new message is refused with **422 `chat_assistant_compacting_in_progress`** and nothing is saved or charged. Only the flag counts: `is_compacting`. There is no lease or timer in the request. A worker that died mid-run leaves the flag set, and the **compact reaper** (section 5) frees it within about a minute. A chat that is only waiting out a failed compaction is **not** compacting, so sending is allowed; the answer then uses the latest summary plus every row after it.
 
-A chat is **dead** (`is_dead`) when the last retry of its compaction failed (section 4). A new message is refused with **422 `chat_assistant_dead`**, whatever the wait says, nothing is saved, and the user can only use transfer knowledge (section 7) or start a new chat. The check order is: compacting, dead, locked.
+A chat is **dead** (`is_dead`) when the last retry of its compaction failed (section 4), or when it is full (section 2b). A new message is refused with **422 `chat_assistant_dead`** (failed compaction, told apart by `compact_fail_count >= 3`) or **422 `chat_assistant_limit_reached`** (full), whatever the wait says, nothing is saved, and the user can only use transfer knowledge (section 7) or start a new chat. The check order is: compacting, dead, locked.
 
 A chat is **locked** when its compaction failed 3 times in a row and the wait after the last failure is still running (`compact_fail_count >= 3` and `compact_next_attempt_at` in the future). A new message is then refused with **422 `chat_assistant_compaction_locked`**, nothing is saved, and the user can only use transfer knowledge (section 7) or start a new chat. When the wait is over the chat takes messages again and the next message retries the compaction (section 4). The session responses carry `is_dead` (no longer `is_locked`) and the actions that follow it: a dead chat has `can_transfer_knowledge` true and `can_send_attachment` false; a chat that is only locked has neither change (it can neither send nor transfer until its retry).
 
 Continue is rate limited to 10 messages per 60 seconds per user and IP (429 `chat_message_rate_limit_exceeded`). Resend is not limited this way, because repeating it is intended.
 
 If the queue is down after the row was saved, the row is marked 502 at once and `chat-insertion` is pushed, so the FE offers resend instead of leaving a bubble that never gets a reply; the request still answers 503.
+
+### 2b. The turn limit
+
+`max_chat_messages` counts bubbles, two per **turn** (one user message and its reply), so a chat holds `max_turns = ceil(max_chat_messages / 2)` turns: max 10 is 5 turns, max 5 is 3 turns (6 bubbles). Only rows with status 200 count; a failed message and its failed reply leave the count together, so the user can resend. The rules live in [chat_limits.py](../../services/chat_limits.py).
+
+- **New message:** refused with 422 `chat_assistant_limit_reached` once the chat holds `max_turns` successful user messages. The session row is locked (`SELECT ... FOR UPDATE`) while the message is saved, so two messages sent at once cannot both take the last slot. A chat that is full but was never marked dead is marked dead when it refuses.
+- **Last reply:** when the reply that makes the chat hold `max_turns` successful replies is saved, the consumer marks the chat dead (`mark_session_dead`: only while no compaction holds it), tells the FE (`max-conversation-reached`) and queues **no POST compaction**. From here only transfer knowledge compacts the chat. If an earlier POST still holds the chat, the run marks it dead right after it lets go.
+- **Admin changes the limit:** saving a different `max_chat_messages` syncs every chat right away (`ChatSessionRepository.sync_dead_sessions`). Raised: a chat that was dead only because it was full (its compaction retries are not used up) is alive again once it has room. Lowered: a chat that now holds more turns than allowed becomes dead. A compacting chat is skipped.
 
 The resend endpoint follows the same three guards (compacting, dead, locked) and the same payload. The endpoint itself lives in `ContinueChatService` (`services/chat_continue.py`); the project, API key and cost-limit checks are shared with transfer knowledge (`ProjectChatAccess`, `services/chat_project_access.py`).
 
@@ -255,7 +263,7 @@ Rows already folded into the summary (`id <= latest_row_id`) are never sent agai
 
 ## 7. Transfer knowledge
 
-A chat that cannot go on can be carried into a new session: one that holds the maximum number of messages, or one that is **dead** (`is_dead`, section 2). A chat that is only locked, waiting for its retry, cannot be transferred. The endpoint returns no data; everything runs on the compact queue and the result is pushed.
+A chat that cannot go on can be carried into a new session: only a **dead** chat (`is_dead`, section 2; a full chat is marked dead when its last reply is saved) that is not being compacted. A chat that is only locked, waiting for its retry, cannot be transferred. The transfer never changes `is_dead`, and it does not set `is_compacting` (a dead chat is never claimed); a Redis key `chat:transfer:{session_id}` (NX, with a TTL) stops a second transfer of the same chat. The endpoint returns no data; everything runs on the compact queue and the result is pushed.
 
 Why it summarises here: compaction runs on the token budget, not on the message count. A chat can reach `max_chat_messages` without ever having a summary (short messages, or the admin lowered the limit), and a summary only covers the rows up to its `latest_row_id`, so the rows written after it would be lost.
 
@@ -265,8 +273,8 @@ flowchart TD
     B -- No --> E0[403 not owner]
     B -- Yes --> C{chat_assistant_settings configured?}
     C -- No --> E1[422: settings not configured]
-    C -- Yes --> D{"Full (successful rows >= max_chat_messages) or dead?"}
-    D -- No --> E2[422: transfer not ready, with current and max]
+    C -- Yes --> D{"Dead? (full or out of compaction retries)"}
+    D -- No --> E2[422: transfer not ready]
     D -- Yes --> F{Compaction running?}
     F -- Yes --> E3[422: compacting in progress]
     F -- No --> K{"Project, API key and cost limit like continue?"}
@@ -274,15 +282,15 @@ flowchart TD
     K -- Yes --> Q[Publish one XFER message to chat_compact_queue]
     Q -- Queue down --> E5[503]
     Q -- Published --> R([Return no data])
-    Q --> W0{"Worker: claim the chat (ignores the wait)"}
-    W0 -- Taken --> N1[Push error: compacting in progress]
-    W0 -- Claimed --> W["Latest summary + every row after it, no token-budget check: one call, or chunks when too large"]
+    Q --> W0{"Worker: take the chat's transfer lock (Redis)"}
+    W0 -- Already held --> N1[Push error: compacting in progress]
+    W0 -- Free --> W["Latest summary + every row after it, no token-budget check: one call, or chunks when too large"]
     W -- A chunk failed --> N2[Push error: transfer failed, create nothing]
     W -- All succeeded --> S["Create the new session and its one system row, in one transaction"]
     S --> T[Push new-session with the new uid]
 ```
 
-- The worker, not the endpoint, claims the chat, so its heartbeat exists from the first moment and the reaper cannot free it while the job waits in the queue. A double click queues two jobs; the second finds the chat busy and pushes an error, so the FE should disable the button after the first click.
+- The worker, not the endpoint, takes the transfer lock (a Redis key, not `is_compacting`: a dead chat is never marked compacting). A double click queues two jobs; the second finds the lock taken and pushes an error, so the FE should disable the button after the first click.
 - The summary covers the whole chat. The chat's latest summary plus every row after it are compacted whatever the token budget (`plan_compact(..., force=True)`): one call when it fits the model, chunks when it does not. If the latest summary already covers every row, it is used as it is, with no model call. The new session is created only when every chunk succeeded.
 - The compacted bubbles are written on the chat being transferred (the old one), like any compaction, so its latest summary is current. Chunks that succeeded reset its failure streak (`compact_fail_count`, `compact_next_attempt_at`), but never `is_dead`. A failed transfer does **not** add to the streak and sends no Slack alert: the chat is released as it was.
 - The new session has the same project, menu, topic and params and is owned by the user. It gets exactly one `df_engine_chat_assistants` row: `role = system`, content = `PREVIOUS_SUMMARY_PREFIX` + the newest summary. No bubble-compact row is written for it, and the old system rows and templates are not copied: a chat reads the live templates when it answers, and the context builder sends its system summary row (section 6).

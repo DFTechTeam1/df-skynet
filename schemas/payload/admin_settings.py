@@ -160,6 +160,22 @@ class AdminGlobalSettingPayload(BaseModel):
         ),
         examples=[None],
     )
+    image_model: Optional[UUID] = Field(
+        default=None,
+        description=(
+            "ID of the default image model. Must be an image model that is enabled and still "
+            "available. It becomes the main image model. Send null to leave it unset."
+        ),
+        examples=[None],
+    )
+    video_model: Optional[UUID] = Field(
+        default=None,
+        description=(
+            "ID of the default video model. Must be a video model that is enabled and still "
+            "available. It becomes the main video model. Send null to leave it unset."
+        ),
+        examples=[None],
+    )
     prompt_guardrails: Optional[list[PromptValidation]] = Field(
         default=None,
         min_length=1,

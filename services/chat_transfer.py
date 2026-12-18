@@ -30,7 +30,7 @@ class TransferKnowledgeService:
     async def run(self) -> None:
         session = await self._load_session()
         settings = await self._load_settings()
-        self._check_transferable(session, settings["chat_assistant_settings"])
+        self._check_transferable(session)
         access = await ProjectChatAccess(self.db, self.user_id, self.log_prefix).resolve(
             session["project_id"], settings.get("project_class_limitations")
         )
@@ -87,17 +87,6 @@ class TransferKnowledgeService:
             raise DataValidationError(message="chat_assistant_settings_not_configured")
         return settings
 
-    def _check_transferable(self, session: dict[str, Any], chat_assistant_settings: dict[str, Any]) -> None:
-        """Only a chat that cannot go on can be transferred: full, or dead after its last compaction retry failed; and
-        not while a compaction is running."""
-        total_success = sum(
-            1
-            for row in session["chat_assistants"]
-            if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
-        )
-        check_transfer_allowed(
-            total_success=total_success,
-            max_messages=chat_assistant_settings["max_chat_messages"],
-            is_dead=bool(session["is_dead"]),
-            is_compacting=bool(session["is_compacting"]),
-        )
+    def _check_transferable(self, session: dict[str, Any]) -> None:
+        """Only a dead chat can be transferred (it cannot go on), and not while a compaction is running."""
+        check_transfer_allowed(is_dead=bool(session["is_dead"]), is_compacting=bool(session["is_compacting"]))

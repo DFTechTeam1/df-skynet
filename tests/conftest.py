@@ -1,3 +1,4 @@
+import json
 from urllib.parse import urlencode
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -812,5 +813,12 @@ async def chat_settings(authed_client, db_session, chat_ctx):
         if snapshot[model]:
             await db_session.execute(insert(model.__table__), snapshot[model])
     await db_session.commit()
+    # Saving the limit above marked chats dead or alive to fit it: fit them to the limit that was put back
+    from schemas.payload.admin_settings import ChatAssistantSettings
+    from services.repository.chat_sessions import ChatSessionRepository
+
+    restored = next((r["value"] for r in snapshot[DfEngineSettings] if r["key"] == "chat_assistant_settings"), None)
+    restored_max = ChatAssistantSettings(**(json.loads(restored) if isinstance(restored, str) else restored or {}))
+    await ChatSessionRepository(db_session).sync_dead_sessions(restored_max.max_chat_messages)
     for pattern in SETTING_CACHE_PATTERNS:
         await delete_pattern(redis_client(), pattern)

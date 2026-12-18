@@ -16,12 +16,13 @@ def _url(session):
 
 
 def _full_chat(chat_ctx, user_id, **extra):
-    """A chat holding 2 answered messages (the limit set by `chat_settings(max_chat_messages=2)`) behind 2 system rows."""
+    """A chat that took its last reply (limit `chat_settings(max_chat_messages=2)` = 1 turn) behind 2 system rows: it was
+    marked dead when that reply was saved."""
     return make_chat_session(
         chat_ctx,
         user_id,
         [("system", "rules"), ("system", "guidelines"), ("user", "hi"), ("assistant", "hello")],
-        **extra,
+        **{"is_dead": True, **extra},
     )
 
 
@@ -130,10 +131,10 @@ async def test_a_dead_chat_can_be_transferred_before_it_is_full_whatever_its_wai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count, hours", [(3, 3), (5, 3), (3, -1), (2, 3), (0, 0)])
-async def test_a_chat_that_is_only_locked_or_failing_cannot_be_transferred_before_it_is_full(
+async def test_a_chat_that_is_only_locked_or_failing_cannot_be_transferred_before_it_is_dead(
     authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, count, hours
 ):
-    """Not full and not dead: a locked chat waits for its retry (or a new session), whatever its failure streak."""
+    """Not dead: a locked chat waits for its retry (or a new session), whatever its failure streak."""
     await chat_settings(max_chat_messages=500)
     session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "hello")])
     if count:

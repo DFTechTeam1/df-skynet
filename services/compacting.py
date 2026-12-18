@@ -77,13 +77,10 @@ def split_into_chunks(
     return chunks
 
 
-def check_transfer_allowed(total_success: int, max_messages: int, is_dead: bool, is_compacting: bool) -> None:
-    """Transfer knowledge is for a chat that cannot go on: it holds the maximum number of successful messages (user and
-    assistant rows) or it is dead, and it is not being compacted right now. A chat that is only locked by failed
-    compactions waits for its retry. No summary is needed: the transfer compacts the chat itself."""
-    if total_success < max_messages and not is_dead:
-        raise DataValidationError(
-            message="chat_assistant_transfer_not_ready", context={"current": total_success, "max": max_messages}
-        )
+def check_transfer_allowed(is_dead: bool, is_compacting: bool) -> None:
+    """Transfer knowledge is for a chat that cannot go on: it is dead (it holds its last reply, or its compaction retries
+    are used up) and it is not being compacted right now. No summary is needed: the transfer compacts the chat itself."""
+    if not is_dead:
+        raise DataValidationError(message="chat_assistant_transfer_not_ready")
     if is_compacting:
         raise DataValidationError(message="chat_assistant_compacting_in_progress")

@@ -20,10 +20,15 @@ COMPACT_RETRY_HOURS_PER_FAIL = 1
 failed run: 1h after the first, 2h after the second, 3h after the third. At `COMPACT_MAX_FAILS` the chat is locked for
 that last window: no messages. When the window is over the next message retries once; if that last retry fails the chat
 is marked `is_dead` (for good): only transfer knowledge or a new session are left. Any successful chunk resets the
-count to 0, but never `is_dead`."""
+count to 0, but never `is_dead`. A chat is also marked `is_dead` when its last allowed reply is saved (see
+`services/chat_limits.py`); `is_dead` and `is_compacting` are never both true."""
 COMPACT_HEARTBEAT_KEY = "chat:compacting:{session_id}"
 COMPACT_HEARTBEAT_TTL_SECONDS = 30
 COMPACT_HEARTBEAT_INTERVAL_SECONDS = 10
+TRANSFER_LOCK_KEY = "chat:transfer:{session_id}"
+TRANSFER_LOCK_TTL_SECONDS = 900
+"""One transfer knowledge per chat at a time. A dead chat is never marked `is_compacting`, so this Redis key (set with
+NX, deleted when the transfer ends, expiring after TTL if the worker dies) is what stops a second click."""
 COMPACT_REAPER_GRACE_SECONDS = 30
 """A running compaction refreshes its Redis key every INTERVAL seconds (the key lives TTL seconds). The compact reaper
 frees `is_compacting` for a chat whose key is gone, but only once the run is older than GRACE seconds, so a run that
