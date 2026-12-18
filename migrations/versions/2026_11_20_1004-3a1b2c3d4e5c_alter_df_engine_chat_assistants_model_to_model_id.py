@@ -29,8 +29,10 @@ def upgrade() -> None:
     op.add_column(TABLE_NAME, sa.Column("model_id", BIGINT(unsigned=True), nullable=True))
     op.create_foreign_key(FK_NAME, TABLE_NAME, "df_engine_model_options", ["model_id"], ["id"])
     # The old text was the provider model id (e.g. "mistralai/..."); chat only uses text models.
+    # COLLATE: the older catalog table is utf8mb4_unicode_ci, a table made by an earlier migration may carry the
+    # server default (utf8mb4_0900_ai_ci); comparing the two without it fails with error 1267.
     op.execute(
-        f"UPDATE {TABLE_NAME} t JOIN df_engine_model_options m ON m.model_id = t.model AND m.type = 'text' "
+        f"UPDATE {TABLE_NAME} t JOIN df_engine_model_options m ON m.model_id = t.model COLLATE utf8mb4_unicode_ci AND m.type = 'text' "
         "SET t.model_id = m.id"
     )
     op.drop_column(TABLE_NAME, "model")
