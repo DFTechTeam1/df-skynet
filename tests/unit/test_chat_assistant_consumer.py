@@ -161,6 +161,29 @@ async def test_the_files_of_the_message_are_linked_to_the_reply(run):
 
 
 @pytest.mark.asyncio
+async def test_the_files_a_reply_refers_to_are_linked_once(run, monkeypatch):
+    named = [
+        {"uid": "u7", "id": 7, "sourceable_type": "DfEngineUploadFiles"},
+        {"uid": "g9", "id": 9, "sourceable_type": "DfEngineGenerationResults"},
+    ]
+
+    async def referenced(db, session_id, content):
+        assert content == "image1 = <refer to u7>"
+        return named
+
+    monkeypatch.setattr(worker, "find_referenced_files", referenced)
+    out = await run(_reply(content="image1 = <refer to u7>"), attachments=FILES)
+    linked = [(r.sourceable_id, r.sourceable_type) for r in out.db.added if isinstance(r, DfEngineAttachments)]
+    assert linked == [(7, "DfEngineUploadFiles"), (9, "DfEngineGenerationResults")]  # u7 was already linked: no copy
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_refer_tags_looks_up_no_files(run):
+    out = await run(_reply())
+    assert not [r for r in out.db.added if isinstance(r, DfEngineAttachments)]
+
+
+@pytest.mark.asyncio
 async def test_an_unreadable_reply_is_marked_failed(run):
     out = await run("not json at all", attachments=FILES)
     assert out.pushes[0][0] == "failed" and out.reply_id is None
