@@ -12,7 +12,9 @@ from utils import local_time
 
 async def run() -> None:
     now = local_time()
-    year, month = now.year, now.month
+    year, month = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+    if len(sys.argv) == 3:
+        year, month = int(sys.argv[1]), int(sys.argv[2])
     async with make_session(DB_ASYNC_URL)() as db:
         service = ChatReportService(db)
         data = await service.collect(year, month)

@@ -123,3 +123,72 @@ async def test_resend_on_a_dead_chat_is_422_whatever_its_wait(
     )
     assert resp.status_code == 422 and chat_calls.events == []
     assert resp.json()["message"] == resolve_message("chat_assistant_dead", "en")
+
+
+@pytest.mark.asyncio
+async def test_resend_on_a_chat_that_is_dead_because_it_is_full_says_the_chat_is_full(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    from middlewares.lang import resolve_message
+
+    await chat_settings(max_chat_messages=2)
+    session, rows = make_chat_session(
+        chat_ctx,
+        user_id,
+        [
+            ("user", "a"),
+            ("assistant", "b"),
+            ("user", "hi", {"status_code": 400}),
+            ("assistant", "x", {"status_code": 400}),
+        ],
+    )
+    resp = await _resend_while(db_session, session, [rows[2]], authed_client, is_dead=True)
+    assert resp.status_code == 422 and chat_calls.events == []
+    assert resp.json()["message"] == resolve_message("chat_assistant_limit_reached", "en").format(max=2)
+
+
+@pytest.mark.asyncio
+async def test_resend_on_a_full_chat_never_marked_dead_marks_it_dead_and_is_422(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls
+):
+    from sqlalchemy import select
+    from services.mysql.model import DfEngineChatSessions
+
+    await chat_settings(max_chat_messages=2)
+    session, rows = make_chat_session(
+        chat_ctx,
+        user_id,
+        [
+            ("user", "a"),
+            ("assistant", "b"),
+            ("user", "hi", {"status_code": 400}),
+            ("assistant", "x", {"status_code": 400}),
+        ],
+    )
+    resp = await _resend_while(db_session, session, [rows[2]], authed_client, is_dead=False)
+    assert resp.status_code == 422 and chat_calls.events == []
+    await db_session.commit()
+    db_session.expire_all()
+    dead = (
+        await db_session.execute(select(DfEngineChatSessions.is_dead).where(DfEngineChatSessions.id == session.id))
+    ).scalar_one()  # type: ignore
+    assert dead is True
+
+
+@pytest.mark.asyncio
+async def test_resend_of_a_failed_turn_is_accepted_while_the_good_turns_leave_room(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings(max_chat_messages=4)
+    session, rows = make_chat_session(
+        chat_ctx,
+        user_id,
+        [
+            ("user", "a"),
+            ("assistant", "b"),
+            ("user", "hi", {"status_code": 502}),
+            ("assistant", "x", {"status_code": 502}),
+        ],
+    )
+    resp = await authed_client.call("PATCH", f"/api/chat-assistants/{session.uid}/resend/{rows[2].uid}")
+    assert resp.status_code == 200

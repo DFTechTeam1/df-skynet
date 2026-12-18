@@ -5,7 +5,7 @@ from services.mysql import make_session
 from services.rmq.handlers.chunk_compact import run_plan
 from sqlalchemy import select
 from services.mysql.model import DfEngineChatSessions, Projects
-from services.rmq.handlers.compact_bubble import claim_compacting, plan_compact, release_compacting
+from services.rmq.handlers.compact_bubble import claim_compacting, mark_dead_if_full, plan_compact, release_compacting
 from services.rmq.handlers.transfer_knowledge import compact_transfer
 from services.slack_message import notify_compaction_locked
 from services.rmq.publisher import publish_message
@@ -62,6 +62,8 @@ async def compact_if_needed(payload: dict[str, Any], up_to_row_id: int, compact_
             finally:
                 if await release_compacting(db, payload["session_id"], ok, started_at):
                     await alert_locked(db, payload)
+                # The last reply may have landed while this run held the chat: it is marked dead now that it let go
+                await mark_dead_if_full(db, payload["session_id"])
     except Exception:
         logging.exception("compacting skipped session_id=%s type=%s", payload["session_id"], compact_type)
 

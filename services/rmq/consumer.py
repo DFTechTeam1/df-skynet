@@ -7,8 +7,12 @@ from aio_pika import connect_robust
 from aio_pika.abc import AbstractChannel, AbstractIncomingMessage
 from apps.secret import RABBITMQ_URL
 from log import logging
+from apps.secret import DB_ASYNC_URL
+from services.mysql import make_session
+from services.pusher import send_max_conversation_reached
 from services.rmq.handlers.chat_assistant import already_answered, run_chat_assistant
 from services.rmq.handlers.chat_failed import mark_chat_failed
+from services.rmq.handlers.compact_bubble import mark_dead_if_full
 from services.rmq.handlers.compact_queue import handle_compact, queue_post_compact
 from services.rmq.handlers.prompt_validation import run_prompt_guardrail
 from services.rmq.publisher import build_message, failed_queue_name
@@ -102,6 +106,11 @@ async def dead_letter(
     await channel.default_exchange.publish(build_message(payload, retry), routing_key=failed_queue_name(queue_name))
 
 
+async def is_chat_full(session_id: int) -> bool:
+    async with make_session(DB_ASYNC_URL)() as db:
+        return await mark_dead_if_full(db, session_id)
+
+
 async def dispatch_chat(payload: dict[str, Any]) -> None:
     # A message that already has a reply (redelivered after its worker saved the reply but before the ack) is done
     if await already_answered(payload["chat_id"]):
@@ -116,8 +125,12 @@ async def dispatch_chat(payload: dict[str, Any]) -> None:
 
     if payload.get("chat_assistants"):
         reply_id = await run_chat_assistant(payload)
-        # POST: fold the answer into the summary, on the compact queue
         if reply_id:
+            # The last allowed reply: the chat is dead from here, only transfer knowledge may compact it, so no POST
+            if await is_chat_full(payload["session_id"]):
+                send_max_conversation_reached(payload["session_uid"])
+                return
+            # POST: fold the answer into the summary, on the compact queue
             await queue_post_compact(payload, reply_id)
 
 

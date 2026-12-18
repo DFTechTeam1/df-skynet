@@ -1,4 +1,5 @@
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncGenerator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from apps.secret import DB_ASYNC_URL
@@ -8,8 +9,14 @@ from services.mysql import make_session
 from services.mysql.model import DfEngineApiKeys, DfEngineChatAssistants, DfEngineChatSessions
 from services.pusher import send_new_session, send_new_session_error
 from services.rmq.handlers.chunk_compact import run_plan
-from services.rmq.handlers.compact_bubble import claim_compacting, get_latest_compact, plan_compact, release_compacting
-from static.variables.chat_assistant import COMPACT_TRANSFER, PREVIOUS_SUMMARY_PREFIX
+from services.redis import client as redis_client
+from services.rmq.handlers.compact_bubble import get_latest_compact, plan_compact
+from static.variables.chat_assistant import (
+    COMPACT_TRANSFER,
+    PREVIOUS_SUMMARY_PREFIX,
+    TRANSFER_LOCK_KEY,
+    TRANSFER_LOCK_TTL_SECONDS,
+)
 
 
 class TransferFailed(Exception):
@@ -18,6 +25,21 @@ class TransferFailed(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+@asynccontextmanager
+async def transfer_lock(session_id: int) -> AsyncGenerator[None, None]:
+    """One transfer per chat at a time. Only a dead chat is transferred and a dead chat is never `is_compacting`, so the
+    guard is a Redis key, not the flag. A second run fails fast; the key is freed when the run ends."""
+    key = TRANSFER_LOCK_KEY.format(session_id=session_id)
+    if not await redis_client().set(key, "1", nx=True, ex=TRANSFER_LOCK_TTL_SECONDS):
+        raise TransferFailed("chat_assistant_compacting_in_progress")
+    try:
+        yield
+    finally:
+        await redis_client().delete(
+            key
+        )  # ponytail: a run longer than the TTL loses its lock; add a refresh if chats get that big
 
 
 async def summarise_chat(db: AsyncSession, payload: dict[str, Any]) -> str:
@@ -71,20 +93,15 @@ async def create_session_with_summary(db: AsyncSession, payload: dict[str, Any],
 
 
 async def compact_transfer(payload: dict[str, Any]) -> None:
-    """Transfer knowledge, on the compact queue: claims the chat, summarises all of it, then creates the new session and
-    tells the FE (`new-session` with its uid, on the chat's channel). Any failure tells the FE why (`new-session` with
-    an error, on the user's channel) and creates nothing. Never raises. A failed transfer does not count as a failed
-    compaction: the chat is released as it was (chunks that did succeed still ended the failure streak)."""
+    """Transfer knowledge, on the compact queue: takes the chat's transfer lock, summarises all of it, then creates the
+    new session and tells the FE (`new-session` with its uid, on the chat's channel). Any failure tells the FE why
+    (`new-session` with an error, on the user's channel) and creates nothing. Never raises. The chat's own flags
+    (`is_dead`, `is_compacting`) are not touched; chunks that did succeed still ended the failure streak."""
     try:
         async with make_session(DB_ASYNC_URL)() as db:
-            started_at = await claim_compacting(db, payload["session_id"], transfer=True)
-            if started_at is None:  # a second click, or a compaction that started meanwhile
-                raise TransferFailed("chat_assistant_compacting_in_progress")
-            try:
+            async with transfer_lock(payload["session_id"]):  # a second click, or a transfer still running
                 summary = await summarise_chat(db, payload)
                 new_session_uid = await create_session_with_summary(db, payload, summary)
-            finally:
-                await release_compacting(db, payload["session_id"], None, started_at)
     except TransferFailed as exc:
         send_new_session_error(payload["user_id"], resolve_message(exc.message, payload["lang"]))
     except Exception:

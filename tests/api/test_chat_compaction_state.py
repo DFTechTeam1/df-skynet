@@ -42,10 +42,9 @@ async def test_a_free_chat_is_claimed_and_gets_its_start_time(db_session, new_ch
 
 
 @pytest.mark.asyncio
-async def test_a_chat_that_is_compacting_cannot_be_claimed_not_even_for_a_transfer(db_session, new_chat):
+async def test_a_chat_that_is_compacting_cannot_be_claimed(db_session, new_chat):
     await _set(db_session, new_chat, is_compacting=True, compacting_started_at=local_time())
     assert await compact_bubble.claim_compacting(db_session, new_chat.id) is None
-    assert await compact_bubble.claim_compacting(db_session, new_chat.id, transfer=True) is None
 
 
 @pytest.mark.asyncio
@@ -63,16 +62,11 @@ async def test_a_chat_waiting_out_a_failure_is_claimed_again_only_once_the_wait_
 
 
 @pytest.mark.asyncio
-async def test_a_transfer_claims_a_locked_chat_inside_its_wait(db_session, new_chat):
-    await _set(
-        db_session,
-        new_chat,
-        compact_fail_count=3,
-        compacting_started_at=local_time(),
-        compact_next_attempt_at=local_time() + timedelta(hours=3),
-    )
+async def test_a_dead_chat_is_never_claimed_so_the_two_flags_are_never_both_true(db_session, new_chat):
+    await _set(db_session, new_chat, is_dead=True)
     assert await compact_bubble.claim_compacting(db_session, new_chat.id) is None
-    assert await compact_bubble.claim_compacting(db_session, new_chat.id, transfer=True) is not None
+    row = await _row(db_session, new_chat)
+    assert (row.is_dead, row.is_compacting) == (True, False)
 
 
 # ---- release and the invariants -------------------------------------------------------------------------------
@@ -214,7 +208,7 @@ async def test_a_successful_last_retry_keeps_the_chat_alive(db_session, new_chat
 
 
 @pytest.mark.asyncio
-async def test_nothing_clears_is_dead_and_a_dead_chat_is_only_claimed_by_a_transfer(db_session, new_chat):
+async def test_nothing_clears_is_dead_and_a_dead_chat_is_never_claimed(db_session, new_chat):
     await _set(
         db_session,
         new_chat,
@@ -223,8 +217,29 @@ async def test_nothing_clears_is_dead_and_a_dead_chat_is_only_claimed_by_a_trans
         compacting_started_at=local_time(),
         compact_next_attempt_at=local_time() - timedelta(hours=1),
     )  # even with the wait over
-    assert await compact_bubble.claim_compacting(db_session, new_chat.id) is None  # PRE and POST never retry it
-    assert await compact_bubble.claim_compacting(db_session, new_chat.id, transfer=True) is not None
+    assert (
+        await compact_bubble.claim_compacting(db_session, new_chat.id) is None
+    )  # PRE, POST and transfer never claim it
     await _set(db_session, new_chat, compact_fail_count=0, compact_next_attempt_at=None)  # a transfer reset the streak
     await compact_bubble.release_compacting(db_session, new_chat.id, None, None)
     assert (await _row(db_session, new_chat)).is_dead is True
+
+
+@pytest.mark.asyncio
+async def test_a_chat_is_marked_dead_only_while_no_compaction_holds_it(db_session, new_chat):
+    await _set(db_session, new_chat, is_compacting=True, compacting_started_at=local_time())
+    assert await compact_bubble.mark_session_dead(db_session, new_chat.id) is False
+    row = await _row(db_session, new_chat)
+    assert (row.is_dead, row.is_compacting) == (False, True)
+    await compact_bubble.release_compacting(db_session, new_chat.id, True, None)
+    assert await compact_bubble.mark_session_dead(db_session, new_chat.id) is True
+    row = await _row(db_session, new_chat)
+    assert (row.is_dead, row.is_compacting) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_the_failed_last_retry_marks_dead_and_frees_the_flag_in_one_step(db_session, new_chat):
+    await _set(db_session, new_chat, is_compacting=True, compact_fail_count=3, compacting_started_at=local_time())
+    await compact_bubble.release_compacting(db_session, new_chat.id, False, local_time())
+    row = await _row(db_session, new_chat)
+    assert (row.is_dead, row.is_compacting) == (True, False)

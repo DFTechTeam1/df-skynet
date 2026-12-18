@@ -3,7 +3,7 @@ from typing import Any, Optional
 from uuid import UUID
 import traceback
 from fastapi import status
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
 from error import AuthorizationError, DataNotFoundError, DataValidationError, ServiceError
@@ -13,6 +13,7 @@ from schemas.format.openrouter import Attachment, Message, is_video
 from schemas.payload.chat_assistants import ContinueSessionPayload
 from schemas.payload.feature_management import FeatureTypes
 from services.chat_project_access import ProjectAccess, ProjectChatAccess, load_admin_settings
+from services.chat_limits import count_successful, is_dead_by_compaction, max_turns
 from services.compacting import is_locked
 from services.mysql import query
 from services.mysql.model import (
@@ -36,6 +37,7 @@ from services.repository.generation_results import GenerationResultRepository
 from services.repository.model_options import ModelOptionRepository
 from services.repository.uploaded_files import UploadedFileRepository
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
+from services.rmq.handlers.compact_bubble import mark_session_dead
 from services.rmq.publisher import publish_message
 from static.variables.chat_assistant import (
     COMPACT_PRE,
@@ -77,13 +79,14 @@ class ContinueChatService:
 
     async def run(self, schema: ContinueSessionPayload) -> str:
         """Returns the uid of the user message that was stored."""
+        await self._lock_session()
         session = await self._load_session()
-        self._check_chat_open(session)
+        settings = await self._load_settings()
+        self._check_chat_open(session, settings.chat_assistant_settings)
         history_rows = session["chat_assistants"]
         self._check_generate_prompt(schema, history_rows)
 
-        settings = await self._load_settings()
-        self._check_message_limit(history_rows, settings.chat_assistant_settings)
+        await self._check_message_limit(session, settings.chat_assistant_settings)
         access = await ProjectChatAccess(self.db, self.user_id, self.log_prefix).resolve(
             session["project_id"], settings.global_project_settings
         )
@@ -101,6 +104,16 @@ class ContinueChatService:
         )
         await self._publish(message, user_chat, user_chat_uid)
         return user_chat_uid
+
+    async def _lock_session(self) -> None:
+        """Holds the session row until the message is saved, so two messages sent at the same moment are checked one
+        after the other: the turn limit cannot be passed by both. It is the first read of the request, so what is read
+        after it is current."""
+        await self.db.execute(
+            select(DfEngineChatSessions.id)  # type: ignore
+            .where(DfEngineChatSessions.uid == str(self.session_uid))  # type: ignore
+            .with_for_update()
+        )
 
     async def _load_session(self) -> dict[str, Any]:
         """The session with its rows, once it is known to belong to the caller and not to be archived."""
@@ -148,15 +161,21 @@ class ContinueChatService:
             raise DataValidationError(message="chat_assistant_archived")
         return session
 
-    def _check_chat_open(self, session: dict[str, Any]) -> None:
+    def _check_chat_open(self, session: dict[str, Any], chat_assistant_settings: dict[str, Any]) -> None:
         """A chat takes no message while a compaction runs, once it is dead, or while its failed compactions have it
-        locked."""
+        locked. A dead chat is either full or out of compaction retries; each has its own message."""
         # Compacting blocks the chat while a run is going; a dead worker's flag is freed by the compact reaper
         if session["is_compacting"]:
             logging.warning(f"{self.log_prefix} chat is being compacted")
             raise DataValidationError(message="chat_assistant_compacting_in_progress")
-        # Dead: the last compaction retry failed, the chat can no longer be continued
         if session["is_dead"]:
+            if not is_dead_by_compaction(session["compact_fail_count"]):
+                logging.warning(f"{self.log_prefix} chat is full")
+                raise DataValidationError(
+                    message="chat_assistant_limit_reached",
+                    context={"max": chat_assistant_settings["max_chat_messages"]},
+                )
+            # Dead: the last compaction retry failed, the chat can no longer be continued
             logging.warning(f"{self.log_prefix} chat is dead after failed compactions")
             raise DataValidationError(message="chat_assistant_dead")
         # Locked: the compaction retries are used up and the wait after the last one is still running
@@ -208,15 +227,17 @@ class ContinueChatService:
             raise DataValidationError(message="chat_assistant_settings_not_configured")
         return ChatSettings(assistant_model, prompt_guardrails, global_project_settings, chat_assistant_settings)
 
-    def _check_message_limit(self, history_rows: list[dict[str, Any]], chat_assistant_settings: dict[str, Any]) -> None:
-        # A chat holds a limited number of successful messages (the user's and the assistant's; failed ones and
-        # system prompts are not counted)
+    async def _check_message_limit(self, session: dict[str, Any], chat_assistant_settings: dict[str, Any]) -> None:
+        """A chat holds `max_turns` successful user messages (see `services/chat_limits.py`); each one gets its reply, so
+        the user's and the assistant's bubbles stay equal. A chat that is full but was never marked dead (it filled up
+        before the rule existed) is marked now, so it can be transferred."""
         max_chat_messages = chat_assistant_settings["max_chat_messages"]
-        total_messages = sum(
-            1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
-        )
-        if total_messages >= max_chat_messages:
-            logging.warning(f"{self.log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
+        total_turns = count_successful(session["chat_assistants"], "user")
+        if total_turns >= max_turns(max_chat_messages):
+            logging.warning(
+                f"{self.log_prefix} message limit reached: {total_turns}/{max_turns(max_chat_messages)} turns"
+            )
+            await mark_session_dead(self.db, session["id"])
             raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
 
     def _guardrails_for_chat(self, prompt_guardrails: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
