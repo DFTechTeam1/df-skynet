@@ -36,6 +36,7 @@ class GenerationResultRepository(BaseRepository):
                 DfEngineGenerationResults.id,
                 DfEngineGenerationResults.uid,
                 DfEngineGenerationResults.path,
+                DfEngineGenerationResults.size,
             ),
             "generation_result_not_found",
             filters,

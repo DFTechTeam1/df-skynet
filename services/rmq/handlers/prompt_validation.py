@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Any
 from sqlalchemy import update
@@ -8,6 +9,7 @@ from services.chat_assistants import call_chat_completions, provider_error_messa
 from services.mysql import get_usd_rate, make_session
 from services.mysql.model import DfEngineApiKeys, DfEngineChatAssistants, DfEngineGuardrailValidations
 from services.pusher import send_chat_assistant, send_chat_insertion
+from services.slack_message import notify_chat_failed
 
 
 async def run_prompt_guardrail(payload: dict[str, Any]) -> bool:
@@ -91,6 +93,7 @@ async def run_prompt_guardrail(payload: dict[str, Any]) -> bool:
     if chat_assistant:
         send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
         send_chat_assistant("failed", payload["session_uid"], chat_assistant.uid)
+        await asyncio.to_thread(notify_chat_failed, payload, refusal_text, "blocked by guardrail")
 
     # The caller continues to the chat assistant only when this is True
     return is_validation_success

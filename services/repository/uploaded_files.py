@@ -26,6 +26,7 @@ class UploadedFileRepository(BaseRepository):
                 DfEngineUploadFiles.id,
                 DfEngineUploadFiles.uid,
                 DfEngineUploadFiles.path,
+                DfEngineUploadFiles.size,
             ),
             "uploaded_file_not_found",
             filters,

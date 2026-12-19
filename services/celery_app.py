@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.schedules import crontab
 from apps.secret import CELERY_BROKER_URL, CELERY_RESULT_BACKEND
 
 
@@ -15,6 +16,7 @@ TOKEN_HEARTBEAT = "df_engine.token_heartbeat"
 SEARCH_UPSERT = "df_engine.search_upsert"
 SEARCH_DELETE = "df_engine.search_delete"
 SEARCH_BACKFILL = "df_engine.search_backfill"
+TEMP_COMPRESSED_SWEEP = "df_engine.temp_compressed_sweep"
 
 TASK_ROUTES = {
     IMAGE_GENERATION: {"queue": "image_generation"},
@@ -29,6 +31,7 @@ TASK_ROUTES = {
     SEARCH_UPSERT: {"queue": "search_sync"},
     SEARCH_DELETE: {"queue": "search_sync"},
     SEARCH_BACKFILL: {"queue": "search_sync"},
+    TEMP_COMPRESSED_SWEEP: {"queue": "udin_uploads"},
 }
 
 BEAT_SCHEDULE = {
@@ -38,6 +41,10 @@ BEAT_SCHEDULE = {
     "compact-reaper-every-30-seconds": {"task": COMPACT_REAPER, "schedule": 30.0},
     "token-heartbeat-every-30-minutes": {"task": TOKEN_HEARTBEAT, "schedule": 1800.0},
     "search-backfill-hourly": {"task": SEARCH_BACKFILL, "schedule": 3600.0},
+    "temp-compressed-sweep-monday-midnight": {
+        "task": TEMP_COMPRESSED_SWEEP,
+        "schedule": crontab(hour=0, minute=0, day_of_week=1),
+    },
 }
 
 celery_app = Celery(
@@ -55,6 +62,7 @@ celery_app = Celery(
         "services.tasks.token_heartbeat",
         "services.tasks.search_sync",
         "services.tasks.thumbnail",
+        "services.tasks.temp_compressed_sweep",
     ],
 )
 

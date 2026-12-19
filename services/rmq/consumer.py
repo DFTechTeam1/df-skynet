@@ -8,6 +8,7 @@ from aio_pika.abc import AbstractChannel, AbstractIncomingMessage
 from apps.secret import RABBITMQ_URL
 from log import logging
 from apps.secret import DB_ASYNC_URL
+from services.image_compress import remove_temp_files
 from services.mysql import make_session
 from services.pusher import send_max_conversation_reached
 from services.rmq.handlers.chat_assistant import already_answered, run_chat_assistant
@@ -112,6 +113,13 @@ async def is_chat_full(session_id: int) -> bool:
 
 
 async def dispatch_chat(payload: dict[str, Any]) -> None:
+    await answer_message(payload)
+    # Finished (answered, rejected or skipped): the smaller image copies are no longer needed. A failure raises before
+    # this line on purpose, the retry still needs them; `mark_chat_failed` removes them once the retries are used up.
+    remove_temp_files(payload.get("temp_files"))
+
+
+async def answer_message(payload: dict[str, Any]) -> None:
     # A message that already has a reply (redelivered after its worker saved the reply but before the ack) is done
     if await already_answered(payload["chat_id"]):
         logging.info("chat message already answered, skipping chat_id=%s", payload["chat_id"])

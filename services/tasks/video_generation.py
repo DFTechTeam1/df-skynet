@@ -50,6 +50,7 @@ def video_generation(
     headers: Optional[dict[str, str]] = None,
     payload: Optional[dict[str, Any]] = None,
     is_poll: bool = False,
+    temp_files: Optional[list[str]] = None,  # image copies in storages/temp-compressed, deleted by GenerationTask
 ) -> dict[str, Any]:
     with get_sync_db() as db:
         ctx = SyncedConnectionContext(db, sync_client(), CacheKeys())
@@ -108,7 +109,7 @@ def video_generation(
 
         video_generation.apply_async(  # type: ignore
             args=[generation_id, user_id],
-            kwargs={"headers": headers, "is_poll": True},
+            kwargs={"headers": headers, "is_poll": True, "temp_files": temp_files},
             countdown=POLL_INTERVAL_SECONDS,
         )
         return {"generation_id": generation_id, "status": body["status"]}
