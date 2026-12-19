@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import traceback
@@ -27,6 +28,7 @@ from services.chat_report import ChatReportService, build_report, send_report_em
 from apps.secret import TARGET_CHAT_ASSISTANT_EMAILS
 from middlewares.lang import resolve_message
 from services.chat_transfer import TransferKnowledgeService
+from services.slack_message import notify_chat_failed
 from services.pusher import send_chat_insertion, send_max_conversation_reached
 from services.chat_limits import count_successful, is_dead_by_compaction, max_turns
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
@@ -841,8 +843,9 @@ class ChatAssistantsController(CoreDependencies):
             send_chat_insertion("success", str(new_session.uid), user_chat.uid)
             try:
                 await publish_message(consumer_payload)
-            except ServiceError:
+            except ServiceError as exc:
                 # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await asyncio.to_thread(notify_chat_failed, consumer_payload, exc)
                 await self.db.execute(
                     update(DfEngineChatAssistants)
                     .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
@@ -1692,8 +1695,9 @@ class ChatAssistantsController(CoreDependencies):
             # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
             try:
                 await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
-            except ServiceError:
+            except ServiceError as exc:
                 # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await asyncio.to_thread(notify_chat_failed, rmq_message, exc)
                 await self.db.execute(
                     update(DfEngineChatAssistants)
                     .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore

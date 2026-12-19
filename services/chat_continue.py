@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import UUID
+import asyncio
 import traceback
 from fastapi import status
 from sqlalchemy import select, update
@@ -30,6 +31,7 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generations import GenerationKinds, DfEngineGenerations
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.slack_message import notify_chat_failed
 from services.pusher import send_chat_insertion, send_max_conversation_reached
 from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_sessions import ChatSessionRepository
@@ -513,8 +515,9 @@ class ContinueChatService:
         # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
         try:
             await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
-        except ServiceError:
+        except ServiceError as exc:
             # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+            await asyncio.to_thread(notify_chat_failed, rmq_message, exc)
             await self.db.execute(
                 update(DfEngineChatAssistants)
                 .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore

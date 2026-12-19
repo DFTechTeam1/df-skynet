@@ -18,6 +18,7 @@ from services.mysql.model.df_engine_generations import GenerationStatuses
 from services.mysql.model.df_engine_queues import QueueEventTypes
 from services.pusher import broadcast_generation_status
 from services.redis import CacheKeys, delete_pattern_sync, invalidate_project_files_sync, sync_client
+from services.slack_message import notify_generation_failed
 
 
 class GenerationStageError(Exception):
@@ -137,6 +138,7 @@ def _mark_generation_failed(
     message: str = "Generation failed",
     source: Literal["openrouter", "udin", "system"] = "system",
     status_code: Optional[int] = None,
+    task_name: str = "",
 ) -> None:
     try:
         with get_sync_db() as db:
@@ -172,6 +174,7 @@ def _mark_generation_failed(
             delete_pattern_sync(sync_client(), CacheKeys().generation_files_main_list_pattern(task_id))
         if project_id is not None:
             invalidate_project_files_sync(sync_client(), CacheKeys(), project_id)
+        notify_generation_failed(generation_id, message, source, status_code, task_name)
     except Exception:
         logging.exception(f"failed to mark generation failed generation_id={generation_id}")
 
@@ -300,9 +303,9 @@ class GenerationTask(celery_app.Task):
         generation_id = args[0] if args else kwargs["generation_id"]
         _release_reupload_lock(generation_id)
         if isinstance(exc, GenerationStageError):
-            _mark_generation_failed(generation_id, str(exc), exc.source, exc.status_code)
+            _mark_generation_failed(generation_id, str(exc), exc.source, exc.status_code, task_name=self.name)
         else:
-            _mark_generation_failed(generation_id, str(exc) or exc.__class__.__name__)
+            _mark_generation_failed(generation_id, str(exc) or exc.__class__.__name__, task_name=self.name)
         cleanup_generation(generation_id)  # final failure only: retries return early above
         log_queue(
             generation_id=generation_id,
