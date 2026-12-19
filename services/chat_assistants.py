@@ -21,6 +21,7 @@ def provider_error_message(body: Any) -> Optional[str]:
     raw = (error.get("metadata") or {}).get("raw")
     for message in (
         ((raw or {}).get("error") or {}).get("message") if isinstance(raw, dict) else None,
+        raw.get("message") if isinstance(raw, dict) else None,  # e.g. Bedrock: {"message": "image exceeds 5 MB..."}
         error.get("message"),
     ):
         if isinstance(message, str) and message.strip():
