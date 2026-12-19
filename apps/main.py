@@ -22,6 +22,7 @@ from middlewares.language import LanguageMiddleware
 from apps.secret import CORS_ALLOWED_ORIGINS
 from services.frame_reference_color import FRAME_COLOR_DIR
 from services.image_compress import TEMP_COMPRESSED_DIR
+from utils.static_files import NoStoreFiles
 from services.thumbnail import THUMBNAIL_DIR
 
 app = FastAPI(title="DF-Skynet", version="1.0", docs_url=None, redoc_url=None)
@@ -42,7 +43,7 @@ os.makedirs(TEMP_COMPRESSED_DIR, exist_ok=True)
 
 app.mount("/api/storages/frame_reference_colors", StaticFiles(directory=FRAME_COLOR_DIR), name="frame_reference_colors")
 app.mount("/api/storages/thumbnail", StaticFiles(directory=THUMBNAIL_DIR), name="thumbnail")
-app.mount("/api/storages/temp-compressed", StaticFiles(directory=TEMP_COMPRESSED_DIR), name="temp_compressed")
+app.mount("/api/storages/temp-compressed", NoStoreFiles(directory=TEMP_COMPRESSED_DIR), name="temp_compressed")
 
 register_exception_handlers(app)
 register_controllers_to_app(app, CoreDependencies)
