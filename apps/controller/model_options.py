@@ -471,7 +471,14 @@ class ModelOptionsController(CoreDependencies):
                             "name": item.get("name") or model_id,
                             "created": item.get("created"),
                             "description": item.get("description"),
-                            "architecture": item.get("architecture"),
+                            # video/image models report top-level `input_modalities` ([{"type": "audio"}, ...]):
+                            # keep them in the text-model shape so one check reads both
+                            "architecture": item.get("architecture")
+                            or (
+                                {"input_modalities": [m["type"] for m in item["input_modalities"] if m.get("type")]}
+                                if item.get("input_modalities")
+                                else None
+                            ),
                             "supported_parameters": item.get("supported_parameters"),
                             "default_parameters": item.get("default_parameters"),
                             "supports_streaming": item.get("supports_streaming"),

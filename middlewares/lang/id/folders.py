@@ -3,7 +3,7 @@ class FoldersMessage:
         self.message: dict[str, str] = {
             "folder_not_found": "Folder tidak ditemukan.",
             "folder_path_not_found": "Path folder ini bukan milik proyek ini. Pilih folder dari file tree proyek ini.",
-            "invalid_upload_path": "File hanya dapat diunggah ke folder upload/images atau upload/videos milik proyek ini, atau folder di dalamnya.",
+            "invalid_upload_path": "File hanya dapat diunggah ke folder upload/images, upload/videos atau upload/others milik proyek ini, atau folder di dalamnya.",
             "folder_delete_not_permitted": "Anda tidak memiliki izin untuk menghapus folder ini.",
             "folder_move_not_permitted": "Anda tidak memiliki izin untuk memindahkan folder ini.",
             "folder_rename_not_permitted": "Anda tidak memiliki izin untuk mengubah nama folder ini.",

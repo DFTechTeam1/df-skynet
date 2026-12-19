@@ -80,3 +80,12 @@ def test_corrupt_image_returns_none_and_leaves_no_file(thumbnail_dir, monkeypatc
 
     assert thumbnail.create("storage/p/upload/images/a.png", "bad") is None
     assert list(thumbnail_dir.iterdir()) == []
+
+
+def test_payload_sends_audio_references_as_audio_url():
+    payload = parse_openrouter_payload("m", "p", {}, ["i.png", "a.mp3"], "video", audio_urls={"a.mp3"})
+
+    assert payload["input_references"] == [
+        {"type": "image_url", "image_url": {"url": "i.png"}},
+        {"type": "audio_url", "audio_url": {"url": "a.mp3"}},
+    ]
