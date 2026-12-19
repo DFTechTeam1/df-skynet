@@ -1,3 +1,4 @@
+import json
 from urllib.parse import urlencode
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -45,6 +46,16 @@ def app():
     from apps.main import app
 
     return app
+
+
+@pytest.fixture(autouse=True)
+def _no_real_slack(monkeypatch):
+    """Every Slack alert goes through the ERP backend login in `LOGIN_URL`. With it blanked, both senders return before
+    any request, so a test run never posts to the real Slack channel. A test of the senders sets its own values."""
+    from services import slack_message, slack_notifier
+
+    for module in (slack_message, slack_notifier):
+        monkeypatch.setattr(module, "LOGIN_URL", "")
 
 
 @pytest.fixture(autouse=True)

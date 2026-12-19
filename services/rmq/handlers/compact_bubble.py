@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from log import logging
 from schemas.format.openrouter import Message, TransferKnowledgeResponse
 from services.chat_assistants import call_chat_completions, default_max_completion_tokens, max_token_model
+from services.chat_limits import has_reached_turn_limit
+from services.chat_project_access import load_admin_settings
 from services.chat_transcript import build_transcript
 from services.compacting import needs_compact, next_attempt_at, split_into_chunks
 from services.mysql import get_usd_rate
@@ -22,6 +24,7 @@ from services.mysql.model import (
 )
 from services.pusher import send_compacting_session
 from services.redis import client as redis_client
+from services.repository.admin_settings import AdminSettingRepository
 from services.repository.bubble_compacts import BubbleCompactRepository
 from services.repository.chat_assistants import ChatAssistantRepository
 from services.repository.model_options import ModelOptionRepository
@@ -104,33 +107,68 @@ async def plan_compact(
     )
 
 
-async def claim_compacting(db: AsyncSession, session_id: int, transfer: bool = False) -> Optional[datetime]:
+async def claim_compacting(db: AsyncSession, session_id: int) -> Optional[datetime]:
     """Takes the chat for compaction in one conditional UPDATE: of two runs for the same chat only one changes the
     row, the other must skip. No row lock is held during the long model call. Returns the start time written (the run
     keeps it in memory, see `release_compacting`), or None when the chat was not free.
 
     A chat is free when no run holds it, it is not dead, and it is not waiting out a failed compaction
-    (`compact_next_attempt_at` is empty or past, which is also what lets a retry happen once the wait is over). A
-    transfer ignores the wait and a dead chat's flag: the endpoint has already checked that the chat may be
-    transferred, and transfer knowledge is all a dead chat has left."""
+    (`compact_next_attempt_at` is empty or past, which is also what lets a retry happen once the wait is over). A dead
+    chat is never claimed, so `is_dead` and `is_compacting` are never both true: the transfer of a dead chat is guarded
+    by `transfer_lock` instead."""
     now = local_time()
     conditions = [
         DfEngineChatSessions.id == session_id,  # type: ignore
         DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
+        DfEngineChatSessions.is_dead.is_(False),  # type: ignore
+        or_(
+            DfEngineChatSessions.compact_next_attempt_at.is_(None),  # type: ignore
+            DfEngineChatSessions.compact_next_attempt_at <= now,  # type: ignore
+        ),
     ]
-    if not transfer:
-        conditions.append(DfEngineChatSessions.is_dead.is_(False))  # type: ignore
-        conditions.append(
-            or_(
-                DfEngineChatSessions.compact_next_attempt_at.is_(None),  # type: ignore
-                DfEngineChatSessions.compact_next_attempt_at <= now,  # type: ignore
-            )
-        )
     result = await db.execute(
         update(DfEngineChatSessions).where(*conditions).values(is_compacting=True, compacting_started_at=now)
     )
     await db.commit()
     return now if result.rowcount == 1 else None  # type: ignore
+
+
+async def mark_session_dead(db: AsyncSession, session_id: int) -> bool:
+    """Marks the chat dead (it holds its last reply: only transfer knowledge is left). Does nothing while a compaction
+    holds the chat, so the two flags are never both true; the compaction run marks it once it lets go. Returns whether
+    the chat was marked."""
+    result = await db.execute(
+        update(DfEngineChatSessions)
+        .where(
+            DfEngineChatSessions.id == session_id,  # type: ignore
+            DfEngineChatSessions.is_compacting.is_(False),  # type: ignore
+        )
+        .values(is_dead=True)
+    )
+    await db.commit()
+    return result.rowcount == 1  # type: ignore
+
+
+async def mark_dead_if_full(db: AsyncSession, session_id: int) -> bool:
+    """True when the chat holds its last allowed reply (see `has_reached_turn_limit`); it is then marked dead, as soon as
+    no compaction holds it (`mark_session_dead`). False when it still has room, or no limit is configured."""
+    settings = await load_admin_settings(AdminSettingRepository(db), ["chat_assistant_settings"], raise_if_null=False)
+    max_chat_messages = (settings.get("chat_assistant_settings") or {}).get("max_chat_messages")
+    if max_chat_messages is None:
+        return False
+    rows = await ChatAssistantRepository(db).get_chat_assistant(
+        columns=(DfEngineChatAssistants.role, DfEngineChatAssistants.status_code),
+        filters=(
+            DfEngineChatAssistants.session_id == session_id,
+            DfEngineChatAssistants.role == "assistant",
+        ),
+        fetch_one=False,
+        raise_if_null=False,
+    )
+    if not has_reached_turn_limit(rows, max_chat_messages):
+        return False
+    await mark_session_dead(db, session_id)
+    return True
 
 
 async def release_compacting(

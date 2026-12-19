@@ -52,6 +52,7 @@ def image_generation(
     user_id: int,
     headers: Optional[dict[str, str]] = None,
     payload: Optional[dict[str, Any]] = None,
+    temp_files: Optional[list[str]] = None,  # image copies in storages/temp-compressed, deleted by GenerationTask
 ) -> dict[str, Any]:
     with get_sync_db() as db:
         ctx = SyncedConnectionContext(db, sync_client(), CacheKeys())

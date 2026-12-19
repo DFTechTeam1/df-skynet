@@ -118,7 +118,7 @@ def search_backfill() -> dict[str, int]:
             db.query(DfEngineUploadFiles)
             .options(*upload_load_options())
             .filter(
-                DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video)),
+                DfEngineUploadFiles.type.in_((UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio)),
                 or_(
                     DfEngineUploadFiles.indexed_at.is_(None),
                     DfEngineUploadFiles.indexed_at < DfEngineUploadFiles.updated_at,

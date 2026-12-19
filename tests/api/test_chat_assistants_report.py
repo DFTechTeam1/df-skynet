@@ -1,10 +1,25 @@
 from io import BytesIO
 import pytest
 from openpyxl import load_workbook
+from sqlalchemy import select
+from services.chat_report import MODEL_ROLES, ROLES, ChatReportService
+from services.mysql.model import Employees, Users
 from services.chat_report import build_workbook
 from tests.helpers import make_chat_session
 
-URL = "/api/chat-assistants/reports/monthly"
+URL = "/api/chat-assistants/reports"
+
+
+async def report_user_id(db_session, is_employee: bool = True) -> int:
+    """A non-root user (the report leaves root out) who is, or is not, registered as an employee."""
+    root_ids = (
+        select(MODEL_ROLES.c.model_id).join(ROLES, ROLES.c.id == MODEL_ROLES.c.role_id).where(ROLES.c.name == "root")
+    )
+    has_employee = Users.employee_id.in_(select(Employees.id)) if is_employee else Users.employee_id.is_(None)
+    # raises NoResultFound when the test database has no such user
+    return (
+        await db_session.execute(select(Users.id).where(Users.id.not_in(root_ids), has_employee).limit(1))
+    ).scalar_one()
 
 
 @pytest.mark.asyncio
@@ -12,12 +27,12 @@ async def test_report_without_data_is_200_and_sends_nothing(authed_client, monke
     sent = []
     monkeypatch.setattr("apps.controller.chat_assistants.send_report_email", lambda *a: sent.append(a))
     res = await authed_client.call("POST", URL, json={"year": 2001, "month": 1})
-    assert res.status_code == 200 and res.json()["data"] == {"sent": False, "sessions": 0}
+    assert res.status_code == 200 and res.json()["data"] == {"projects": 0, "people": 0, "sessions": 0}
     assert sent == []
 
 
 @pytest.mark.asyncio
-async def test_report_with_data_is_200_and_queues_the_email(authed_client, chat_ctx, user_id, monkeypatch):
+async def test_report_with_data_is_200_and_queues_the_email(authed_client, chat_ctx, db_session, monkeypatch):
     sent = []
     monkeypatch.setattr("apps.controller.chat_assistants.send_report_email", lambda *a: sent.append(a))
     monkeypatch.setattr("apps.controller.chat_assistants.TARGET_CHAT_ASSISTANT_EMAILS", ["a@b.co"])
@@ -26,25 +41,25 @@ async def test_report_with_data_is_200_and_queues_the_email(authed_client, chat_
         return {"email_host": "h"}
 
     monkeypatch.setattr("services.chat_report.ChatReportService.mail_settings", mail_settings)
-    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi"), ("assistant", "yo")])
+    session, _ = make_chat_session(chat_ctx, await report_user_id(db_session), [("user", "hi"), ("assistant", "yo")])
     res = await authed_client.call(
         "POST", URL, json={"year": session.created_at.year, "month": session.created_at.month}
     )
     data = res.json()["data"]
-    assert res.status_code == 200 and data["sent"] is True and data["sessions"] >= 1
+    assert res.status_code == 200 and set(data) == {"projects", "people", "sessions"} and data["sessions"] >= 1
     assert len(sent) == 1 and sent[0][2] == ["a@b.co"]
 
 
 @pytest.mark.asyncio
-async def test_report_without_mail_config_is_200_and_sends_nothing(authed_client, chat_ctx, user_id, monkeypatch):
+async def test_report_without_mail_config_is_200_and_sends_nothing(authed_client, chat_ctx, db_session, monkeypatch):
     sent = []
     monkeypatch.setattr("apps.controller.chat_assistants.send_report_email", lambda *a: sent.append(a))
     monkeypatch.setattr("apps.controller.chat_assistants.TARGET_CHAT_ASSISTANT_EMAILS", [])
-    session, _ = make_chat_session(chat_ctx, user_id, [("user", "hi")])
+    session, _ = make_chat_session(chat_ctx, await report_user_id(db_session), [("user", "hi")])
     res = await authed_client.call(
         "POST", URL, json={"year": session.created_at.year, "month": session.created_at.month}
     )
-    assert res.status_code == 200 and res.json()["data"]["sent"] is False and sent == []
+    assert res.status_code == 200 and res.json()["data"]["sessions"] >= 1 and sent == []
 
 
 @pytest.mark.asyncio
@@ -112,3 +127,13 @@ def test_email_lists_only_the_five_costliest_projects():
     html = build_html(2026, 12, rows, [])
     assert all(f"Proj{i}" in html for i in range(3, 8)) and not any(f"Proj{i}" in html for i in range(3))
     assert "Other projects (3)" in html
+
+
+@pytest.mark.asyncio
+async def test_report_leaves_out_users_who_are_not_employees(chat_ctx, db_session):
+    outsider, _ = make_chat_session(chat_ctx, await report_user_id(db_session, is_employee=False), [("user", "hi")])
+    employee, _ = make_chat_session(chat_ctx, await report_user_id(db_session), [("user", "hi")])
+    await db_session.commit()  # end the read snapshot so the new chats are visible
+    data = await ChatReportService(db_session).collect(employee.created_at.year, employee.created_at.month)
+    ids = {row["id"] for row in data["sessions"]}
+    assert employee.id in ids and outsider.id not in ids

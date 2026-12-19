@@ -55,3 +55,22 @@ def test_videos_are_sent_as_video_url_and_images_as_image_url():
     media = [p for p in parts if p["type"] != "text"]
     assert [p["type"] for p in media] == ["video_url", "video_url", "image_url"]
     assert media[0]["video_url"] == {"url": "https://x/videos/a%20b.mp4"}
+
+
+def test_audio_is_sent_as_audio_url():
+    files = [Attachment(uid=n, url=f"https://x/others/{n}", source="upload") for n in ("a.mp3", "b.png")]
+    media = [p for p in Message.build("user", "hi", files).to_payload()["content"] if p["type"] != "text"]
+    assert media == [
+        {"type": "audio_url", "audio_url": {"url": "https://x/others/a.mp3"}},
+        {"type": "image_url", "image_url": {"url": "https://x/others/b.png"}},
+    ]
+
+
+def test_unsupported_media_names_the_missing_modality():
+    from schemas.format.openrouter import unsupported_media
+
+    urls = ["https://x/a.mp3", "https://x/b.mp4", "https://x/c.png"]
+    assert unsupported_media(urls, ["text", "image", "video"]) == "audio"
+    assert unsupported_media(urls, ["text", "image", "audio"]) == "video"
+    assert unsupported_media(urls, ["text", "image", "video", "audio"]) is None
+    assert unsupported_media(urls, None) is None

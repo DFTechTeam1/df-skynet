@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class Attachment(BaseModel):
     """
-    source.upload: data comes from df_engine_upload_files with type of image or video
+    source.upload: data comes from df_engine_upload_files with type of image, video or audio
     source.generated: data comes from df_engine_generation_results with generaion type in image, image_edit or video
     source.element: for future use, this will mapped from elements table
     """
@@ -19,7 +19,7 @@ class Attachment(BaseModel):
         ...,
         description=(
             "Copy from the source= value in the attachment marker. "
-            "upload = user-uploaded image or video, generated = image or video generation output, element = project element."
+            "upload = user-uploaded image, video or audio, generated = image or video generation output, element = project element."
         ),
     )
     url: str = Field(
@@ -38,8 +38,22 @@ def is_video(url: str) -> bool:
     return (mimetypes.guess_type(url)[0] or "").startswith("video/")
 
 
+def is_audio(url: str) -> bool:
+    return (mimetypes.guess_type(url)[0] or "").startswith("audio/")
+
+
+def unsupported_media(urls: list[str], modalities: Optional[list[str]]) -> Optional[str]:
+    """The first media kind (video or audio) among `urls` that the model's input `modalities` lack, else None.
+    A model that doesn't list its modalities is let through."""
+    if modalities:
+        for kind, check in (("video", is_video), ("audio", is_audio)):
+            if kind not in modalities and any(check(url) for url in urls):
+                return kind
+    return None
+
+
 class Content(BaseModel):
-    type: Literal["text", "image_url", "video_url"] = "text"
+    type: Literal["text", "image_url", "video_url", "audio_url"] = "text"
     text: Optional[str] = None
     url: Optional[str] = None
 
@@ -66,7 +80,8 @@ class Message(BaseModel):
         for a in attachments or []:
             contents.append(Content(text=a.marker()))
             if media:
-                contents.append(Content(type="video_url" if is_video(a.url) else "image_url", url=a.url))
+                kind = "video_url" if is_video(a.url) else "audio_url" if is_audio(a.url) else "image_url"
+                contents.append(Content(type=kind, url=a.url))
         return cls(role=role, contents=contents)
 
     def to_payload(self) -> dict[str, Any]:

@@ -1,3 +1,5 @@
+import asyncio
+import re
 import time
 from decimal import Decimal
 from typing import Any, Optional
@@ -16,11 +18,17 @@ from services.mysql.model import (
     DfEngineChatAssistants,
     DfEngineChatReferences,
     DfEngineChatSessions,
+    DfEngineGenerationResults,
+    DfEngineUploadFiles,
 )
 from services.rmq.handlers.chat_context import build_chat_messages
 from services.rmq.handlers.chat_failed import is_duplicate_reply, mark_chat_failed
 from services.pusher import send_chat_assistant, send_chat_insertion
+from services.slack_message import notify_chat_failed
 from utils import local_time
+
+
+REFER_TAG = re.compile(r"<refer to ([0-9a-f-]{36})>", re.IGNORECASE)
 
 
 def max_completion_tokens_of(top_provider: Optional[dict[str, Any]]) -> Optional[int]:
@@ -30,6 +38,23 @@ def max_completion_tokens_of(top_provider: Optional[dict[str, Any]]) -> Optional
     if not context_length:
         return None
     return default_max_completion_tokens(context_length, int(top_provider.get("max_completion_tokens") or 0)) or None
+
+
+def referenced_uids(content: str) -> list[str]:
+    """Each uid the reply names with `<refer to uid>`, once, in order of first appearance."""
+    return list(dict.fromkeys(uid.lower() for uid in REFER_TAG.findall(content)))
+
+
+async def find_missing_files(db: AsyncSession, content: str, linked_uids: set[str]) -> list[dict[str, Any]]:
+    """The files the reply names that are not linked yet. No query when it names none, or all are linked already."""
+    missing = [uid for uid in referenced_uids(content) if uid not in linked_uids]
+    if not missing:
+        return []
+    found = []
+    for model in (DfEngineUploadFiles, DfEngineGenerationResults):
+        rows = await db.execute(select(model.id, model.uid).where(model.uid.in_(missing)))  # type: ignore
+        found += [{"id": row_id, "uid": uid, "sourceable_type": model.__name__} for row_id, uid in rows.all()]
+    return found
 
 
 async def already_answered(chat_id: int) -> bool:
@@ -180,7 +205,8 @@ async def answer_chat(payload: dict[str, Any], messages: list[dict[str, Any]]) -
                 .values(status_code=status_code)
             )
 
-        # Link the message's files to the reply
+        # Link the message's files to the reply, plus the files it names with <refer to uid> that are still missing
+        refs = [*refs, *await find_missing_files(db, content, {r["uid"].lower() for r in refs})]
         if refs:
             attachments = [
                 DfEngineAttachments(sourceable_id=r["id"], sourceable_type=r["sourceable_type"]) for r in refs
@@ -201,4 +227,6 @@ async def answer_chat(payload: dict[str, Any], messages: list[dict[str, Any]]) -
     if not is_success or payload.get("generate_prompt"):
         send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
     send_chat_assistant("success" if is_success else "failed", payload["session_uid"], chat_assistant.uid)
+    if not is_success:
+        await asyncio.to_thread(notify_chat_failed, payload, content, "model error")
     return chat_assistant.id if is_success else None

@@ -71,7 +71,7 @@ def test_send_chat_assistant_uses_session_channel_and_chat_uid(monkeypatch):
     assert calls[0] == ("chat-sessions-sess-uid", "chat-response", {"s": "success", "cid": "chat-uid"})
     validate_channel(calls[0][0])  # the real Pusher client rejects names with characters like ":"
     validate_channel(f"chat-sessions-{uuid4()}")
-    assert calls[1][1] == "token-update"
+    assert len(calls) == 1  # the token update is left to the 30-minute token heartbeat
 
 
 def test_send_chat_assistant_swallows_errors(monkeypatch):

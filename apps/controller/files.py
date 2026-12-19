@@ -42,7 +42,7 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generation_uploads import UploadStatuses
 from services.mysql.model.df_engine_generations import GenerationStatuses
-from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.mysql.model.df_engine_upload_files import UPLOAD_FOLDER_TYPES, UploadFileTypes
 from services.tasks.udin_uploader import udin_uploader
 from services.tasks.thumbnail import generate_thumbnail
 from error import AuthorizationError, DataNotFoundError, DataValidationError
@@ -64,6 +64,7 @@ from services.files import (
     has_override,
     resolve_files,
     project_root_path,
+    upload_file_type,
 )
 from services.dto.asynced.projects import get_project, get_project_task
 from services.dto.asynced.files import (
@@ -565,7 +566,7 @@ class FilesController(CoreDependencies):
     @controller.post(
         "/files/{task_uid}/uploads",
         summary="Upload to Udin.",
-        description="Upload your photos or videos to a task or song. Photos can be JPG, JPEG or PNG, and videos can be MP4.",
+        description="Upload your photos, videos or other files (audio) to a task or song. Photos can be JPG, JPEG or PNG, videos can be MP4, and `others` takes audio files.",
         status_code=status.HTTP_200_OK,
         tags=["Files"],
         response_model=Response,
@@ -578,7 +579,7 @@ class FilesController(CoreDependencies):
             None,
             max_length=1024,
             description="Existing folder to upload into (a path from the file tree). Defaults to the type root: "
-            "`upload/images` or `upload/videos`.",
+            "`upload/images`, `upload/videos` or `upload/others`.",
         ),
     ) -> Response:
         response = Response()
@@ -604,11 +605,11 @@ class FilesController(CoreDependencies):
                     raise DataNotFoundError(message="folder_path_not_found", error={"path": ["folder_path_not_found"]})
                 if not any(
                     path == f"{project_dir}/upload/{kind}" or path.startswith(f"{project_dir}/upload/{kind}/")
-                    for kind in ("images", "videos")
+                    for kind in UPLOAD_FOLDER_TYPES
                 ):
                     raise DataValidationError(message="invalid_upload_path", error={"path": ["invalid_upload_path"]})
 
-                is_root = path in (f"{project_dir}/upload/images", f"{project_dir}/upload/videos")
+                is_root = path in (f"{project_dir}/upload/{kind}" for kind in UPLOAD_FOLDER_TYPES)
                 if not is_root:
                     owner = (
                         DfEngineUploadFiles.task_id == task_id  # type: ignore
@@ -689,7 +690,7 @@ class FilesController(CoreDependencies):
                 rows.append(
                     DfEngineUploadFiles(
                         name=item["name"],
-                        type=UploadFileTypes.video if "/videos/" in item["path"] else UploadFileTypes.image,
+                        type=upload_file_type(item["path"]),
                         path=item["path"],
                         md5=item.get("md5"),
                         size=item["size"],
@@ -758,7 +759,12 @@ class FilesController(CoreDependencies):
 
             if search:
                 uploaded, generated = await search_project_files(
-                    str(project_uid), search, ("image", "image_edit", "video", "folder"), user_id, can_override, my_task
+                    str(project_uid),
+                    search,
+                    ("image", "image_edit", "video", "audio", "folder"),
+                    user_id,
+                    can_override,
+                    my_task,
                 )
                 if not uploaded and not generated:
                     response.data = None

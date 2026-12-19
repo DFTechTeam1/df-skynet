@@ -12,12 +12,21 @@ class UploadFileTypes(StrEnum):
     video = auto()
     image = auto()
     folder = auto()
+    audio = auto()
 
 
 UPLOAD_TYPE_ICON_COLOR: dict[str, dict[str, str]] = {
     UploadFileTypes.image: {"icon": "mdi-image", "color": "blue"},
     UploadFileTypes.video: {"icon": "mdi-video", "color": "purple"},
     UploadFileTypes.folder: {"icon": "mdi-folder", "color": "amber"},
+    UploadFileTypes.audio: {"icon": "mdi-music", "color": "pink"},
+}
+
+# `upload/<folder>` -> the type its files are flagged with. Add a new kind (e.g. documents) here + a migration.
+UPLOAD_FOLDER_TYPES: dict[str, UploadFileTypes] = {
+    "images": UploadFileTypes.image,
+    "videos": UploadFileTypes.video,
+    "others": UploadFileTypes.audio,
 }
 
 

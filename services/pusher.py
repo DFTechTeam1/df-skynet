@@ -62,8 +62,6 @@ def send_chat_assistant(status: Literal["success", "failed"], session_uid: str, 
         get_pusher().trigger(f"chat-sessions-{session_uid}", "chat-response", {"s": status, "cid": chat_uid})
     except Exception:
         logging.exception(f"pusher chat broadcast failed session_uid={session_uid} chat_uid={chat_uid}")
-    if status in ("success", "failed"):
-        broadcast_token()
 
 
 def send_max_conversation_reached(session_uid: str) -> None:

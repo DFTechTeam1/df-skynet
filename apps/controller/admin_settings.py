@@ -34,6 +34,11 @@ from services.redis import get_json, set_json, delete_pattern
 
 
 SETTING_CODE = "admin_setting"
+MODEL_SETTINGS = {
+    "assistant_model": (ModelUsageTypes.text, "engine"),
+    "image_model": (ModelUsageTypes.image, "image"),
+    "video_model": (ModelUsageTypes.video, "video"),
+}
 
 
 class AdminSettingsController(CoreDependencies):
@@ -176,8 +181,12 @@ class AdminSettingsController(CoreDependencies):
     ) -> Response:
         response = Response()
         try:
-            assistant_model = None
-            if schema.assistant_model is not None:
+            model_refs: dict[str, Optional[dict[str, Any]]] = {}
+            for field, (kind, label) in MODEL_SETTINGS.items():
+                uid = getattr(schema, field)
+                model_refs[field] = None
+                if uid is None:
+                    continue
                 model = await self.model_option_repo.get_model(
                     columns=(
                         DfEngineModelOptions.id,
@@ -189,15 +198,15 @@ class AdminSettingsController(CoreDependencies):
                         DfEngineModelOptions.is_available,
                         DfEngineModelOptions.top_provider,
                     ),
-                    filters=(DfEngineModelOptions.uid == str(schema.assistant_model),),  # type: ignore
+                    filters=(DfEngineModelOptions.uid == str(uid),),  # type: ignore
                 )
-                if model["type"] != ModelUsageTypes.text:
-                    raise DataValidationError(message="setting_engine_model_must_be_text")
+                if model["type"] != kind:
+                    raise DataValidationError(message=f"setting_{label}_model_must_be_{kind.value}")
                 if not model["is_enabled"]:
-                    raise DataValidationError(message="setting_engine_model_must_be_enabled")
+                    raise DataValidationError(message=f"setting_{label}_model_must_be_enabled")
                 if not model["is_available"]:
-                    raise DataValidationError(message="setting_engine_model_must_be_available")
-                assistant_model = {k: model[k] for k in ("id", "uid", "model_id", "name", "top_provider")}
+                    raise DataValidationError(message=f"setting_{label}_model_must_be_available")
+                model_refs[field] = {k: model[k] for k in ("id", "uid", "model_id", "name", "top_provider")}
 
             project_classes = await query(
                 db=self.db,
@@ -245,7 +254,7 @@ class AdminSettingsController(CoreDependencies):
             incoming = {
                 "folder_depth_limit": schema.folder_depth_limit,
                 "chat_assistant_settings": schema.chat_assistant_settings.model_dump(mode="json"),
-                "assistant_model": assistant_model,
+                **model_refs,
                 "prompt_guardrails": prompt_guardrails,
                 "project_class_limitations": [
                     {
@@ -281,6 +290,21 @@ class AdminSettingsController(CoreDependencies):
                 ]
             )
 
+            for field, (kind, _) in MODEL_SETTINGS.items():
+                chosen = model_refs[field]
+                demote = (DfEngineModelOptions.type == kind, DfEngineModelOptions.is_main.is_(True))  # type: ignore
+                if chosen is not None:
+                    await self.model_option_repo.update(
+                        filters=(*demote, DfEngineModelOptions.id != chosen["id"]),  # type: ignore
+                        values={"is_main": False},
+                    )
+                    await self.model_option_repo.update(
+                        filters=(DfEngineModelOptions.id == chosen["id"],),  # type: ignore
+                        values={"is_main": True},
+                    )
+                else:
+                    await self.model_option_repo.update(filters=demote, values={"is_main": False})  # type: ignore
+
             changed = bool(previous) and previous != incoming
             if changed:
                 user_row = await self.user_repo.get_user(
@@ -305,6 +329,7 @@ class AdminSettingsController(CoreDependencies):
 
             await self.db.flush()
             await delete_pattern(self.redis, self.cache_key.setting_pattern())
+            await delete_pattern(self.redis, self.cache_key.models_pattern())
             logging.info(f"user={self.user['user_id']} saved admin global setting changed={changed}")
 
             response.data = incoming

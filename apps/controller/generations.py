@@ -82,15 +82,18 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generations import GENERATION_KIND_ICON_COLOR, GenerationKinds, GenerationStatuses
 from services.mysql.model.df_engine_model_options import ModelUsageTypes
+from services.mysql.model.df_engine_upload_files import UploadFileTypes
 from services.mysql.model.projects import PROJECT_STATUS_ONGOING
 from services.mysql.model.transfer_team_members import TRANSFER_STATUS_APPROVED
 from services.openrouter import GUARDRAIL_INSTRUCTION, call_prompt_guardrail
+from services.slack_message import notify_generation_failed
 from services.redis import CacheKeys, delete_pattern, get_json, invalidate_project_files, set_json
 from services.search.query import search_project_files, search_task_generations
 from services.tasks.image_generation import image_generation
 from services.tasks.video_generation import video_generation
 from utils import local_time
-from utils.formatter import format_datetime, format_udin_url, format_user_employees
+from services.image_compress import media_url, remove_temp_files
+from utils.formatter import format_datetime, format_user_employees
 from utils.serializer import serialize
 from validations.model import (
     validate_image_generation_parameter,
@@ -147,7 +150,9 @@ class GenerationsController(CoreDependencies):
                 )
                 await overlay_favourites(ctx, generated_docs, user_id)
                 generated_files = [GeneratedFile(**doc) for doc in generated_docs]
-                uploaded_files = [UploadedFile(**doc) for doc in uploaded_docs if doc["kind"] in ("image", "video")]
+                uploaded_files = [
+                    UploadedFile(**doc) for doc in uploaded_docs if doc["kind"] in ("image", "video", "audio")
+                ]
             else:
                 generations = await self.generation_result_repo.get_picker_files(project_id, user_id, my_task)
                 uploads = await self.uploaded_file_repo.get_picker_files(project_id, user_id, my_task)
@@ -156,9 +161,10 @@ class GenerationsController(CoreDependencies):
 
             response.data = [
                 ReferencePicker(type="Image Generations", files=[f for f in generated_files if f.kind != "video"]),
-                ReferencePicker(type="Image Uploads", files=[f for f in uploaded_files if f.kind != "video"]),
+                ReferencePicker(type="Image Uploads", files=[f for f in uploaded_files if f.kind == "image"]),
                 ReferencePicker(type="Video Generations", files=[f for f in generated_files if f.kind == "video"]),
                 ReferencePicker(type="Video Uploads", files=[f for f in uploaded_files if f.kind == "video"]),
+                ReferencePicker(type="Audio Uploads", files=[f for f in uploaded_files if f.kind == "audio"]),
                 ReferencePicker(type="Elements", files=[]),
             ]
             logging.info(
@@ -214,6 +220,7 @@ class GenerationsController(CoreDependencies):
         global_project_settings = None
         assistant_model = None
         queued_generation_uid = None  # set once the job is queued, so a later failure is easy to spot in the logs
+        temp_files: list[str] = []  # smaller copies of big images; the worker deletes them once it is done
         log_prefix = f"[image-edit] user={user_id} file_uid={file_uid} source={schema.source}"
         try:
             logging.info(
@@ -233,6 +240,8 @@ class GenerationsController(CoreDependencies):
                             DfEngineUploadFiles.task_id,  # type: ignore
                             DfEngineUploadFiles.song_id,  # type: ignore
                             DfEngineUploadFiles.path,  # type: ignore
+                            DfEngineUploadFiles.uid,  # type: ignore
+                            DfEngineUploadFiles.size,  # type: ignore
                         ),
                         selectinload(DfEngineUploadFiles.project).options(  # type: ignore
                             load_only(Projects.status, Projects.project_class_id),  # type: ignore
@@ -276,6 +285,8 @@ class GenerationsController(CoreDependencies):
                             DfEngineGenerationResults.generation_id,  # type: ignore
                             DfEngineGenerationResults.parent_id,  # type: ignore
                             DfEngineGenerationResults.path,  # type: ignore
+                            DfEngineGenerationResults.uid,  # type: ignore
+                            DfEngineGenerationResults.size,  # type: ignore
                         ),
                         selectinload(DfEngineGenerationResults.generation).options(  # type: ignore
                             load_only(
@@ -556,6 +567,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineUploadFiles.uid,
                         DfEngineUploadFiles.type.label("kind"),  # type: ignore
                         DfEngineUploadFiles.path,
+                        DfEngineUploadFiles.size,
                     ),
                     filters=(DfEngineUploadFiles.uid.in_(upload_uids),),  # type: ignore
                     fetch_one=False,
@@ -568,6 +580,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineGenerationResults.id,
                         DfEngineGenerationResults.uid,
                         DfEngineGenerationResults.path,
+                        DfEngineGenerationResults.size,
                         DfEngineGenerations.kind,
                     ),
                     joins=(DfEngineGenerationResults.generation,),
@@ -590,12 +603,19 @@ class GenerationsController(CoreDependencies):
                     reference_errors[f"references.{ref.position}"] = [f"reference_{ref.type}_not_found"]
                 elif row["kind"] == GenerationKinds.video:
                     reference_errors[f"references.{ref.position}"] = ["reference_video_not_allowed"]
+                elif row["kind"] == UploadFileTypes.audio:  # only a video generation can take audio
+                    reference_errors[f"references.{ref.position}"] = ["reference_audio_not_allowed"]
                 elif row["kind"] not in IMAGE_KINDS:
                     reference_errors[f"references.{ref.position}"] = [f"reference_{ref.type}_not_image"]
             if reference_errors:
                 only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                only_audio = all(keys == ["reference_audio_not_allowed"] for keys in reference_errors.values())
                 raise DataValidationError(
-                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    message="video_references_not_allowed"
+                    if only_videos
+                    else "audio_references_not_allowed"
+                    if only_audio
+                    else "reference_check_failed",
                     error=reference_errors,
                 )
 
@@ -822,6 +842,7 @@ class GenerationsController(CoreDependencies):
                     self.db.add(failed_generation)
                     await self.db.flush()
                     self.db.add(DfEngineGuardrailValidations(sourceable_id=failed_generation.id, **validation_fields))
+                    failed_id, failed_status = failed_generation.id, failed_generation.status_code
                     await self.db.commit()
 
                     # The failed generation must show up in the file lists
@@ -830,17 +851,21 @@ class GenerationsController(CoreDependencies):
                     await delete_pattern(self.redis, cache_key.generation_file_detail_pattern(user_id))
                     for pattern in cache_key.generation_files_user_lists_patterns(user_id):
                         await delete_pattern(self.redis, pattern)
+                    # Tell Slack like any other failed generation (the row is committed, the alert reads it back)
+                    await asyncio.to_thread(
+                        notify_generation_failed, failed_id, validation_fields["message"], "guardrail", failed_status
+                    )
                     raise rejection
 
             # Build the image URLs for the model: the source first, then the references in order
-            image_urls = [format_udin_url(target_file["path"])]
+            image_urls = [await media_url(target_file, temp_files)]
             upload_reference_ids, generated_reference_ids = [], []
             for ref in extra_references:
                 if ref.type == "diva":
                     image_urls.append(str(ref.diva_url))
                     continue
                 row = reference_rows[ref.type][str(ref.file_uid)]
-                image_urls.append(format_udin_url(row["path"]))
+                image_urls.append(await media_url(row, temp_files))
                 (upload_reference_ids if ref.type == "upload" else generated_reference_ids).append(row["id"])
 
             # Combine the user's prompt, the feature prompts and the focus area
@@ -903,7 +928,9 @@ class GenerationsController(CoreDependencies):
                 user_id,
                 headers={"Authorization": f"Bearer {project_api_key['key']}"},
                 payload=payload,
+                temp_files=temp_files,
             )
+            temp_files.clear()  # queued: the worker owns the copies now
             queued_generation_uid = str(generation.uid)
             logging.info(f"{log_prefix} job queued generation_uid={queued_generation_uid}")
 
@@ -967,10 +994,12 @@ class GenerationsController(CoreDependencies):
                 f"{log_prefix} completed generation_uid={queued_generation_uid} parent_id={target_file['parent_id']}"
             )
         except BaseError as e:
+            remove_temp_files(temp_files)  # empty once the job is queued
             log = logging.error if e.status_code >= 500 else logging.warning
             log(f"{log_prefix} rejected status={e.status_code} reason={e.message} context={e.context} error={e.error}")
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(
                 f"{log_prefix} failed queued_generation_uid={queued_generation_uid} "
                 f"(if set, the job is already queued)\n{traceback.format_exc()}"
@@ -1014,6 +1043,7 @@ class GenerationsController(CoreDependencies):
         global_project_settings = None
         assistant_model = None
         queued_generation_uid = None  # set once the job is queued, so a later failure is easy to spot in the logs
+        temp_files: list[str] = []  # smaller copies of big images; the worker deletes them once it is done
         log_prefix = f"[generate] user={user_id} task_uid={task_uid} type={schema.type}"
         try:
             logging.info(
@@ -1274,7 +1304,13 @@ class GenerationsController(CoreDependencies):
                 )
 
             generation_model = await self.model_option_repo.get_model(
-                columns=(DfEngineModelOptions.id, DfEngineModelOptions.model_id, *capabilities, *extra_columns),
+                columns=(
+                    DfEngineModelOptions.id,
+                    DfEngineModelOptions.model_id,
+                    DfEngineModelOptions.architecture,
+                    *capabilities,
+                    *extra_columns,
+                ),
                 filters=(
                     DfEngineModelOptions.uid == str(schema.model_uid),
                     DfEngineModelOptions.type == usage_type,
@@ -1323,6 +1359,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineUploadFiles.uid,
                         DfEngineUploadFiles.type.label("kind"),  # type: ignore
                         DfEngineUploadFiles.path,
+                        DfEngineUploadFiles.size,
                     ),
                     filters=(DfEngineUploadFiles.uid.in_(upload_uids),),  # type: ignore
                     fetch_one=False,
@@ -1335,6 +1372,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineGenerationResults.id,
                         DfEngineGenerationResults.uid,
                         DfEngineGenerationResults.path,
+                        DfEngineGenerationResults.size,
                         DfEngineGenerations.kind,
                     ),
                     joins=(DfEngineGenerationResults.generation,),
@@ -1350,6 +1388,11 @@ class GenerationsController(CoreDependencies):
                 "generated": {item["uid"]: item for item in reference_results},
             }
             reference_errors = {}
+            # audio goes to video generations only, and only to a model that lists `audio` as an input
+            audio_ok = schema.type == "video" and "audio" in (
+                (generation_model.get("architecture") or {}).get("input_modalities") or []
+            )
+            video_kinds = (*VIDEO_REFERENCE_KINDS, *((UploadFileTypes.audio,) if audio_ok else ()))
             for error_key, ref in media:
                 if ref.type == "diva":
                     continue
@@ -1357,20 +1400,40 @@ class GenerationsController(CoreDependencies):
                 if row is None:
                     reference_errors[error_key] = [f"reference_{ref.type}_not_found"]
                 elif row["kind"] not in (
-                    VIDEO_REFERENCE_KINDS
-                    if schema.type == "video" and error_key.startswith("references.")
-                    else IMAGE_KINDS
+                    video_kinds if schema.type == "video" and error_key.startswith("references.") else IMAGE_KINDS
                 ):
                     video_in_image = schema.type == "image" and row["kind"] == GenerationKinds.video
-                    reference_errors[error_key] = [
-                        "reference_video_not_allowed" if video_in_image else f"reference_{ref.type}_not_image"
-                    ]
+                    if row["kind"] == UploadFileTypes.audio:  # audio is for video generations only
+                        error = (
+                            "reference_audio_not_allowed" if schema.type == "image" else "reference_audio_not_supported"
+                        )
+                    else:
+                        error = "reference_video_not_allowed" if video_in_image else f"reference_{ref.type}_not_image"
+                    reference_errors[error_key] = [error]
             if reference_errors:
                 only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                only_audio = all(keys == ["reference_audio_not_allowed"] for keys in reference_errors.values())
                 raise DataValidationError(
-                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    message="video_references_not_allowed"
+                    if only_videos
+                    else "audio_references_not_allowed"
+                    if only_audio
+                    else "reference_check_failed",
                     error=reference_errors,
                 )
+
+            # Providers reject audio on its own: it has to go with an image or video (a frame counts too)
+            kinds = [
+                reference_rows[ref.type][str(ref.file_uid)]["kind"] for ref in schema.references if ref.type != "diva"
+            ]
+            if UploadFileTypes.audio in kinds and not schema.frame_images:
+                has_visual = any(ref.type == "diva" for ref in schema.references) or any(
+                    kind != UploadFileTypes.audio for kind in kinds
+                )
+                if not has_visual:
+                    raise DataValidationError(
+                        message="audio_reference_needs_visual", error={"references": ["audio_reference_needs_visual"]}
+                    )
 
             logging.info(f"{log_prefix} parameters, references and frames valid")
 
@@ -1604,6 +1667,7 @@ class GenerationsController(CoreDependencies):
                     self.db.add(failed_generation)
                     await self.db.flush()
                     self.db.add(DfEngineGuardrailValidations(sourceable_id=failed_generation.id, **validation_fields))
+                    failed_id, failed_status = failed_generation.id, failed_generation.status_code
                     await self.db.commit()
 
                     # The failed generation must show up in the file lists
@@ -1612,6 +1676,10 @@ class GenerationsController(CoreDependencies):
                     await delete_pattern(self.redis, cache_key.generation_file_detail_pattern(user_id))
                     for pattern in cache_key.generation_files_user_lists_patterns(user_id):
                         await delete_pattern(self.redis, pattern)
+                    # Tell Slack like any other failed generation (the row is committed, the alert reads it back)
+                    await asyncio.to_thread(
+                        notify_generation_failed, failed_id, validation_fields["message"], "guardrail", failed_status
+                    )
                     raise rejection
 
             # Combine the user's prompt and the feature prompts
@@ -1649,21 +1717,24 @@ class GenerationsController(CoreDependencies):
             # then generations.
             image_urls = []
             video_urls: set[str] = set()
+            audio_urls: set[str] = set()
             for ref in sorted(schema.references, key=lambda ref: ("diva", "upload", "generated").index(ref.type)):
                 if ref.type == "diva":
                     image_urls.append(str(ref.diva_url))
                 else:
                     row = reference_rows[ref.type][str(ref.file_uid)]
-                    image_urls.append(format_udin_url(row["path"]))
+                    image_urls.append(await media_url(row, temp_files))
                     if row["kind"] == GenerationKinds.video:
                         video_urls.add(image_urls[-1])
+                    elif row["kind"] == UploadFileTypes.audio:
+                        audio_urls.add(image_urls[-1])
 
             frame_images = []
             for frame in schema.frame_images:
                 if frame.type == "diva":
                     frame_url = str(frame.diva_url)
                 else:
-                    frame_url = format_udin_url(reference_rows[frame.type][str(frame.file_uid)]["path"])
+                    frame_url = await media_url(reference_rows[frame.type][str(frame.file_uid)], temp_files)
                 frame_images.append({"frame_type": frame.frame_type, "image": frame_url})
 
             payload = parse_openrouter_payload(
@@ -1674,6 +1745,7 @@ class GenerationsController(CoreDependencies):
                 schema.type,
                 frame_images,
                 video_urls=video_urls,
+                audio_urls=audio_urls,
             )
 
             # Draw the color image only now that the request is accepted, and add it as the other frame
@@ -1700,7 +1772,9 @@ class GenerationsController(CoreDependencies):
                 user_id,
                 headers={"Authorization": f"Bearer {project_api_key['key']}"},
                 payload=payload,
+                temp_files=temp_files,
             )
+            temp_files.clear()  # queued: the worker owns the copies now
             queued_generation_uid = str(generation.uid)
             logging.info(f"{log_prefix} job queued generation_uid={queued_generation_uid}")
 
@@ -1760,10 +1834,12 @@ class GenerationsController(CoreDependencies):
             await set_json(self.redis, cache_key.generation_detail(user_id, str(record["uid"])), response.data)
             logging.info(f"{log_prefix} completed generation_uid={queued_generation_uid}")
         except BaseError as e:
+            remove_temp_files(temp_files)  # empty once the job is queued
             log = logging.error if e.status_code >= 500 else logging.warning
             log(f"{log_prefix} rejected status={e.status_code} reason={e.message} context={e.context} error={e.error}")
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(
                 f"{log_prefix} failed queued_generation_uid={queued_generation_uid} "
                 f"(if set, the job is already queued)\n{traceback.format_exc()}"

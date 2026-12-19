@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import traceback
@@ -27,8 +28,11 @@ from services.chat_report import ChatReportService, build_report, send_report_em
 from apps.secret import TARGET_CHAT_ASSISTANT_EMAILS
 from middlewares.lang import resolve_message
 from services.chat_transfer import TransferKnowledgeService
-from services.pusher import send_chat_insertion
+from services.slack_message import notify_chat_failed
+from services.pusher import send_chat_insertion, send_max_conversation_reached
+from services.chat_limits import count_successful, is_dead_by_compaction, max_turns
 from services.rmq.handlers.chat_failed import FAILED_STATUS_CODE
+from services.rmq.handlers.compact_bubble import mark_session_dead
 from services.rmq.publisher import publish_message
 from static.variables.chat_assistant import (
     PROMPT_VALIDATION_INSTRUCTION,
@@ -43,14 +47,15 @@ from schemas.format.chat_assistants import (
     ChatSession,
     ProjectChatSession,
 )
-from schemas.format.openrouter import Attachment, Message, is_video
+from schemas.format.openrouter import Attachment, Message, is_audio, is_video, unsupported_media
 from schemas.payload.admin_settings import ChatAssistantSettings
 from services.compacting import (
     build_params_prompt,
     is_locked,
 )
 from utils import local_time
-from utils.formatter import format_udin_url, format_user_employees
+from services.image_compress import media_url, remove_temp_files
+from utils.formatter import format_user_employees
 from services.mysql import query
 from services.mysql.model.df_engine_generations import GenerationKinds
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
@@ -314,6 +319,7 @@ class ChatAssistantsController(CoreDependencies):
         generated_results = None
         attachment_errors = None
         chat_assistant_settings = None
+        temp_files: list[str] = []  # smaller copies of big images, deleted when the answer is done
         log_prefix = f"[chat-assistant:new] user={self.user['user_id']} project={project_uid} menu={schema.menu_uid}"
 
         try:
@@ -633,7 +639,9 @@ class ChatAssistantsController(CoreDependencies):
                 uploaded_files = await self.uploaded_file_repo.get_uploaded_file(
                     filters=(
                         DfEngineUploadFiles.uid.in_(uploaded_files),  # type: ignore
-                        DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video]),  # type: ignore
+                        DfEngineUploadFiles.type.in_(
+                            [UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio]
+                        ),  # type: ignore
                     ),
                     raise_if_null=False,
                     fetch_one=False,
@@ -671,22 +679,23 @@ class ChatAssistantsController(CoreDependencies):
 
             # Merge both sources into one list; `type` keeps them distinguishable.
             user_attachments = [
-                {**f, "type": attachment_type, "path": format_udin_url(f["path"])}  # type: ignore
+                {**f, "type": attachment_type, "path": await media_url(f, temp_files)}  # type: ignore
                 for attachment_type, files in (("upload", uploaded_files), ("generated", generated_results))
                 for f in files or []
             ]
 
-            # A video needs a model that reads video; a model that doesn't list its modalities is let through
-            if any(is_video(a["path"]) for a in user_attachments):
+            # A video or audio file needs a model that reads it; a model that doesn't list its modalities is let through
+            if any(is_video(a["path"]) or is_audio(a["path"]) for a in user_attachments):
                 model_option = await self.model_option_repo.get_model(
                     columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                     filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                     raise_if_null=False,
                 )
                 modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-                if modalities and "video" not in modalities:
-                    logging.warning(f"{log_prefix} assistant model can't read video: modalities={modalities}")
-                    raise DataValidationError(message="chat_assistant_video_not_supported")
+                missing = unsupported_media([a["path"] for a in user_attachments], modalities)
+                if missing:
+                    logging.warning(f"{log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                    raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
 
             # The first message is held to the chat's file limit too (the payload already drops repeated files)
             max_unique_attachments = ChatAssistantSettings(**(chat_assistant_settings or {})).max_unique_attachments
@@ -823,6 +832,7 @@ class ChatAssistantsController(CoreDependencies):
                 "chat_id": user_chat.id,
                 "chat_uid": user_chat.uid,
                 "user_id": self.user["user_id"],
+                "temp_files": temp_files,
                 "attachments": [
                     {
                         "uid": a["uid"],
@@ -839,8 +849,9 @@ class ChatAssistantsController(CoreDependencies):
             send_chat_insertion("success", str(new_session.uid), user_chat.uid)
             try:
                 await publish_message(consumer_payload)
-            except ServiceError:
+            except ServiceError as exc:
                 # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await asyncio.to_thread(notify_chat_failed, consumer_payload, exc)
                 await self.db.execute(
                     update(DfEngineChatAssistants)
                     .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
@@ -851,8 +862,10 @@ class ChatAssistantsController(CoreDependencies):
                 raise
             response.data = new_session.uid
         except BaseError:
+            remove_temp_files(temp_files)  # never queued: nobody else will delete them
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(traceback.format_exc())
             raise ServiceError()
         return response
@@ -871,7 +884,9 @@ class ChatAssistantsController(CoreDependencies):
         tags=["Chat Assistants"],
         response_model=Response,
     )
-    async def chat_assistants_with_session_uid_to_get_session_detail(self, session_uid: UUID = Path(...)) -> Response:
+    async def chat_assistants_with_session_uid_to_get_session_detail(
+        self, background_tasks: BackgroundTasks, session_uid: UUID = Path(...)
+    ) -> Response:
         response = Response()
         try:
             session = await self.chat_session_repo.get_chat_session(
@@ -911,6 +926,10 @@ class ChatAssistantsController(CoreDependencies):
             if session["created_by"] != self.user["user_id"] and "root" not in self.user["roles"]:  # type: ignore
                 raise AuthorizationError(message="chat_assistant_not_owner")
 
+            # A message nobody answered yet: tell the FE about the latest one (its answer may still be on its way)
+            pending_uid = await self.chat_assistant_repo.get_latest_unanswered_message_uid(session["id"])
+            if pending_uid:
+                background_tasks.add_task(send_chat_insertion, "success", str(session_uid), pending_uid)
             response.data = [ChatMessage.format(message).model_dump() for message in session["chat_assistants"]]
         except BaseError:
             raise
@@ -1047,7 +1066,7 @@ class ChatAssistantsController(CoreDependencies):
         "/chat-assistants/reports",
         summary="Email the monthly chat assistant report.",
         description=(
-            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200: `data.sent` tells whether anything was sent, and the message says why. Rate limited per user and IP; beyond the limit it answers 429."
+            "Collects every chat session created in the given `year` and `month`, grouped per project and per person, with the active chat assistant and enhance prompt templates. When there is data, an Excel file (sheets: Summary, Sessions, Messages, Templates) and an HTML summary are emailed in the background to the recipients listed in `TARGET_CHAT_ASSISTANT_EMAILS` env variable (comma separated), using the mail credentials stored in the `settings` table. Always answers 200 with the same `data` (`projects`, `people`, `sessions`; all 0 when there is nothing to report); the message says whether the email was queued and, if not, why. Rate limited per user and IP; beyond the limit it answers 429."
         ),
         status_code=status.HTTP_200_OK,
         tags=["Chat Assistants"],
@@ -1069,17 +1088,21 @@ class ChatAssistantsController(CoreDependencies):
             data = await report.collect(schema.year, schema.month)
             lang = current_lang.get()
             fmt = {"year": schema.year, "month": schema.month, "count": len(TARGET_CHAT_ASSISTANT_EMAILS)}
+            rows = summarize(data["sessions"])
+            # same shape whether or not anything is emailed; the message says what happened
+            response.data = {
+                "projects": len({r["project"] for r in rows}),
+                "people": len({r["person"] for r in rows}),
+                "sessions": len(data["sessions"]),
+            }
             if not data["sessions"]:
                 response.message = resolve_message("chat_report_no_data", lang).format(**fmt)
-                response.data = {"sent": False, "sessions": 0}
                 return response
             mail = await report.mail_settings()
             if not (mail and TARGET_CHAT_ASSISTANT_EMAILS):
                 logging.warning("chat report not sent: mail settings or TARGET_CHAT_ASSISTANT_EMAILS missing")
                 response.message = resolve_message("chat_report_not_configured", lang)
-                response.data = {"sent": False, "sessions": len(data["sessions"])}
                 return response
-            rows = summarize(data["sessions"])
             background_tasks.add_task(
                 send_report_email,
                 schema.year,
@@ -1089,12 +1112,6 @@ class ChatAssistantsController(CoreDependencies):
                 *build_report(schema.year, schema.month, data),
             )
             response.message = resolve_message("chat_report_queued", lang).format(**fmt)
-            response.data = {
-                "sent": True,
-                "projects": len({r["project"] for r in rows}),
-                "people": len({r["person"] for r in rows}),
-                "sessions": len(data["sessions"]),
-            }
         except BaseError:
             raise
         except Exception:
@@ -1215,6 +1232,7 @@ class ChatAssistantsController(CoreDependencies):
         project_setting = None
         project_api_key = None
         prompt_validations = []
+        temp_files: list[str] = []  # smaller copies of big images, deleted when the answer is done
         log_prefix = f"[chat-assistant:resend] user={self.user['user_id']} session={session_uid} chat={chat_uid}"
         try:
             session = await self.chat_session_repo.get_chat_session(
@@ -1260,8 +1278,9 @@ class ChatAssistantsController(CoreDependencies):
             if session["is_compacting"]:
                 logging.warning(f"{log_prefix} chat is being compacted")
                 raise DataValidationError(message="chat_assistant_compacting_in_progress")
-            # Dead: the last compaction retry failed, the chat can no longer be continued
-            if session["is_dead"]:
+            # Dead: the last compaction retry failed, the chat can no longer be continued (a chat that is dead because
+            # it is full gets the limit message below)
+            if session["is_dead"] and is_dead_by_compaction(session["compact_fail_count"]):
                 logging.warning(f"{log_prefix} chat is dead after failed compactions")
                 raise DataValidationError(message="chat_assistant_dead")
             # Locked: the compaction retries are used up and the wait after the last one is still running
@@ -1311,14 +1330,13 @@ class ChatAssistantsController(CoreDependencies):
                 logging.warning(f"{log_prefix} chat_assistant_settings is not configured in admin settings")
                 raise DataValidationError(message="chat_assistant_settings_not_configured")
 
-            # A chat holds a limited number of successful messages (the user's and the assistant's; failed ones and
-            # system prompts are not counted)
+            # A chat holds `max_turns` successful user messages, each with its reply (failed ones and system prompts
+            # are not counted). A chat that is full but was never marked dead is marked now, so it can be transferred.
             max_chat_messages = chat_assistant_settings["max_chat_messages"]
-            total_messages = sum(
-                1 for row in history_rows if row["role"] in ("user", "assistant") and (row["status_code"] or 200) == 200
-            )
-            if total_messages >= max_chat_messages:
-                logging.warning(f"{log_prefix} message limit reached: {total_messages}/{max_chat_messages}")
+            if session["is_dead"] or count_successful(history_rows, "user") >= max_turns(max_chat_messages):
+                logging.warning(f"{log_prefix} message limit reached: max_chat_messages={max_chat_messages}")
+                await mark_session_dead(self.db, session["id"])
+                send_max_conversation_reached(str(session_uid))
                 raise DataValidationError(message="chat_assistant_limit_reached", context={"max": max_chat_messages})
 
             # Load project with its PICs, their main API keys, and approved transfers
@@ -1576,18 +1594,24 @@ class ChatAssistantsController(CoreDependencies):
             # The model sees the conversation as it was right before the failed message (later messages are left out).
             rows_before = [row for row in history_rows if row["id"] < target["id"]]
             target_files = [ChatAttachment.format(ref["attachment"]) for ref in target["chat_references"]]
+            # What the provider downloads: the file itself, or a smaller copy of a big image
+            target_urls = [
+                await media_url(ref["attachment"]["upload_file"] or ref["attachment"]["generation_result"], temp_files)
+                for ref in target["chat_references"]
+            ]
 
             # A video needs a model that reads video; a model that doesn't list its modalities is let through
-            if any(is_video(file.path) for file in target_files):
+            if any(is_video(file.path) or is_audio(file.path) for file in target_files):
                 model_option = await self.model_option_repo.get_model(
                     columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                     filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                     raise_if_null=False,
                 )
                 modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-                if modalities and "video" not in modalities:
-                    logging.warning(f"{log_prefix} assistant model can't read video: modalities={modalities}")
-                    raise DataValidationError(message="chat_assistant_video_not_supported")
+                missing = unsupported_media([file.path for file in target_files], modalities)
+                if missing:
+                    logging.warning(f"{log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                    raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
 
             # A new copy of the message goes at the end of the chat; the failed one and its error reply stay as they are
             user_chat = DfEngineChatAssistants(
@@ -1647,7 +1671,7 @@ class ChatAssistantsController(CoreDependencies):
             user_message = Message.build(
                 "user",
                 target["content"],
-                [Attachment(uid=a.uid, url=a.path, source=a.type) for a in target_files],  # type: ignore
+                [Attachment(uid=a.uid, url=url, source=a.type) for a, url in zip(target_files, target_urls)],  # type: ignore
             ).to_payload()
             guardrail_messages = []
             if prompt_validations:
@@ -1672,6 +1696,7 @@ class ChatAssistantsController(CoreDependencies):
                 "session_uid": str(session_uid),
                 "chat_id": user_chat.id,
                 "chat_uid": user_chat.uid,
+                "temp_files": temp_files,
                 "attachments": [
                     {
                         "uid": ((ref["attachment"]["upload_file"] or ref["attachment"]["generation_result"])["uid"]),
@@ -1686,8 +1711,9 @@ class ChatAssistantsController(CoreDependencies):
             # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
             try:
                 await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
-            except ServiceError:
+            except ServiceError as exc:
                 # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+                await asyncio.to_thread(notify_chat_failed, rmq_message, exc)
                 await self.db.execute(
                     update(DfEngineChatAssistants)
                     .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore
@@ -1698,8 +1724,10 @@ class ChatAssistantsController(CoreDependencies):
                 raise
             response.data = user_chat_uid
         except BaseError:
+            remove_temp_files(temp_files)  # never queued: nobody else will delete them
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(traceback.format_exc())
             raise ServiceError()
         return response

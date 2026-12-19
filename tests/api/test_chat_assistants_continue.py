@@ -335,3 +335,89 @@ async def test_a_chat_that_is_compacting_answers_compacting_before_dead(
     await db_session.commit()
     resp = await authed_client.call("POST", _url(session), json={"content": "x"}, raise_for_status=False)
     assert resp.json()["message"] == resolve_message("chat_assistant_compacting_in_progress", "en")
+
+
+# ---- the limit counts turns: one user message and its reply ----------------------------------------------------
+
+
+def _turns(count, failed=0):
+    """`count` answered turns, then `failed` turns whose message and reply both failed (status 502)."""
+    return [("user", "u"), ("assistant", "a")] * count + [
+        ("user", "u", {"status_code": 502}),
+        ("assistant", "a", {"status_code": 502}),
+    ] * failed
+
+
+async def _is_dead(db_session, session):
+    await db_session.commit()
+    db_session.expire_all()
+    return (
+        await db_session.execute(select(DfEngineChatSessions.is_dead).where(DfEngineChatSessions.id == session.id))
+    ).scalar_one()  # type: ignore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_messages, turns, accepted", [(10, 4, True), (10, 5, False), (5, 2, True), (5, 3, False)])
+async def test_a_chat_takes_user_messages_up_to_its_turns_and_an_odd_max_rounds_up(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls, max_messages, turns, accepted
+):
+    await chat_settings(max_chat_messages=max_messages)
+    session, _ = make_chat_session(chat_ctx, user_id, _turns(turns))
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == (200 if accepted else 422), resp.text
+    if not accepted:
+        assert resp.json()["message"].startswith("This chat is full") and chat_calls.events == []
+
+
+@pytest.mark.asyncio
+async def test_failed_turns_do_not_count_so_the_user_can_resend(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+):
+    await chat_settings(max_chat_messages=10)
+    session, _ = make_chat_session(chat_ctx, user_id, _turns(4, failed=3))  # 8 good bubbles, 6 failed ones
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_is_full_but_never_marked_dead_is_marked_when_it_refuses(
+    authed_client, db_session, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
+):
+    reached = []
+    monkeypatch.setattr("services.chat_continue.send_max_conversation_reached", reached.append)
+    await chat_settings(max_chat_messages=4)
+    session, _ = make_chat_session(chat_ctx, user_id, _turns(2))
+    assert await _is_dead(db_session, session) is False
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == 422 and await _is_dead(db_session, session) is True
+    assert reached == [session.uid]  # only this chat is told it is full, at the moment it refuses
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_is_dead_because_it_is_full_says_so_not_that_its_summary_failed(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls, monkeypatch
+):
+    reached = []
+    monkeypatch.setattr("services.chat_continue.send_max_conversation_reached", reached.append)
+    await chat_settings(max_chat_messages=4)
+    session, _ = make_chat_session(chat_ctx, user_id, _turns(2), is_dead=True)
+    resp = await authed_client.call("POST", _url(session), json={"content": "more"}, raise_for_status=False)
+    assert resp.status_code == 422 and reached == [session.uid]
+    assert resp.json()["message"] == resolve_message("chat_assistant_limit_reached", "en").format(max=4)
+
+
+@pytest.mark.asyncio
+async def test_two_messages_sent_at_once_into_the_last_slot_are_taken_one_after_the_other(
+    authed_client, chat_ctx, chat_settings, user_id, chat_calls
+):
+    import asyncio
+
+    await chat_settings(max_chat_messages=4)
+    session, _ = make_chat_session(chat_ctx, user_id, _turns(1))  # 1 of 2 turns used
+    responses = await asyncio.gather(
+        *(
+            authed_client.call("POST", _url(session), json={"content": f"m{i}"}, raise_for_status=False)
+            for i in range(2)
+        )
+    )
+    assert sorted(r.status_code for r in responses) == [200, 422]
