@@ -10,7 +10,7 @@ from sqlalchemy.orm import load_only, selectinload
 from error import AuthorizationError, DataNotFoundError, DataValidationError, ServiceError
 from log import logging
 from middlewares.lang import current_lang
-from schemas.format.openrouter import Attachment, Message, is_video
+from schemas.format.openrouter import Attachment, Message, is_audio, is_video, unsupported_media
 from schemas.payload.chat_assistants import ContinueSessionPayload
 from schemas.payload.feature_management import FeatureTypes
 from services.chat_project_access import ProjectAccess, ProjectChatAccess, load_admin_settings
@@ -278,7 +278,7 @@ class ContinueChatService:
             uploaded_files = await self.uploaded_file_repo.get_uploaded_file(
                 filters=(
                     DfEngineUploadFiles.uid.in_(uploaded_files),  # type: ignore
-                    DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video]),  # type: ignore
+                    DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio]),  # type: ignore
                 ),
                 raise_if_null=False,
                 fetch_one=False,
@@ -320,16 +320,17 @@ class ContinueChatService:
         ]
 
         # A video needs a model that reads video; a model that doesn't list its modalities is let through
-        if any(is_video(a["path"]) for a in user_attachments):
+        if any(is_video(a["path"]) or is_audio(a["path"]) for a in user_attachments):
             model_option = await self.model_option_repo.get_model(
                 columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                 filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                 raise_if_null=False,
             )
             modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-            if modalities and "video" not in modalities:
-                logging.warning(f"{self.log_prefix} assistant model can't read video: modalities={modalities}")
-                raise DataValidationError(message="chat_assistant_video_not_supported")
+            missing = unsupported_media([a["path"] for a in user_attachments], modalities)
+            if missing:
+                logging.warning(f"{self.log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
         return user_attachments
 
     def _check_attachment_limit(

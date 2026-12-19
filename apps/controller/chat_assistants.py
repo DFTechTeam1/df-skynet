@@ -47,7 +47,7 @@ from schemas.format.chat_assistants import (
     ChatSession,
     ProjectChatSession,
 )
-from schemas.format.openrouter import Attachment, Message, is_video
+from schemas.format.openrouter import Attachment, Message, is_audio, is_video, unsupported_media
 from schemas.payload.admin_settings import ChatAssistantSettings
 from services.compacting import (
     build_params_prompt,
@@ -639,7 +639,9 @@ class ChatAssistantsController(CoreDependencies):
                 uploaded_files = await self.uploaded_file_repo.get_uploaded_file(
                     filters=(
                         DfEngineUploadFiles.uid.in_(uploaded_files),  # type: ignore
-                        DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video]),  # type: ignore
+                        DfEngineUploadFiles.type.in_(
+                            [UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio]
+                        ),  # type: ignore
                     ),
                     raise_if_null=False,
                     fetch_one=False,
@@ -682,17 +684,18 @@ class ChatAssistantsController(CoreDependencies):
                 for f in files or []
             ]
 
-            # A video needs a model that reads video; a model that doesn't list its modalities is let through
-            if any(is_video(a["path"]) for a in user_attachments):
+            # A video or audio file needs a model that reads it; a model that doesn't list its modalities is let through
+            if any(is_video(a["path"]) or is_audio(a["path"]) for a in user_attachments):
                 model_option = await self.model_option_repo.get_model(
                     columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                     filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                     raise_if_null=False,
                 )
                 modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-                if modalities and "video" not in modalities:
-                    logging.warning(f"{log_prefix} assistant model can't read video: modalities={modalities}")
-                    raise DataValidationError(message="chat_assistant_video_not_supported")
+                missing = unsupported_media([a["path"] for a in user_attachments], modalities)
+                if missing:
+                    logging.warning(f"{log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                    raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
 
             # The first message is held to the chat's file limit too (the payload already drops repeated files)
             max_unique_attachments = ChatAssistantSettings(**(chat_assistant_settings or {})).max_unique_attachments
@@ -1598,16 +1601,17 @@ class ChatAssistantsController(CoreDependencies):
             ]
 
             # A video needs a model that reads video; a model that doesn't list its modalities is let through
-            if any(is_video(file.path) for file in target_files):
+            if any(is_video(file.path) or is_audio(file.path) for file in target_files):
                 model_option = await self.model_option_repo.get_model(
                     columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                     filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                     raise_if_null=False,
                 )
                 modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-                if modalities and "video" not in modalities:
-                    logging.warning(f"{log_prefix} assistant model can't read video: modalities={modalities}")
-                    raise DataValidationError(message="chat_assistant_video_not_supported")
+                missing = unsupported_media([file.path for file in target_files], modalities)
+                if missing:
+                    logging.warning(f"{log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                    raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
 
             # A new copy of the message goes at the end of the chat; the failed one and its error reply stay as they are
             user_chat = DfEngineChatAssistants(
