@@ -47,7 +47,7 @@ class UploadedFileRepository(BaseRepository):
             columns=(DfEngineUploadFiles,),
             filters=(
                 DfEngineUploadFiles.project_id == project_id,  # type: ignore
-                DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video]),  # type: ignore
+                DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio]),  # type: ignore
                 *((DfEngineUploadFiles.created_by == viewer_id,) if only_viewer else ()),  # type: ignore
             ),
             options=(

@@ -121,7 +121,7 @@ def group_reference_picker(generations: list[dict[str, Any]], uploads: list[dict
             for generation in generations
             if generation["kind"] != "video"
         ],
-        "Image Uploads": [dict(file) for file in uploads if file["kind"] not in ("video", "folder")],
+        "Image Uploads": [dict(file) for file in uploads if file["kind"] not in ("video", "audio", "folder")],
     }
     return [
         {"type": group, "total": len(files_by_group.get(group, [])), "files": files_by_group.get(group, [])}

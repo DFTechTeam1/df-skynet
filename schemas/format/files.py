@@ -14,12 +14,23 @@ ICON_COLOR_MAP = {
     "chat": {"icon": "mdi-chat-outline", "color": "green"},
     "enhancer": {"icon": "mdi-auto-fix", "color": "amber"},
     "folder": {"icon": "mdi-folder", "color": "amber"},
+    "audio": {"icon": "mdi-music", "color": "pink"},
 }
 
 
 class IconKind(BaseModel):
     kind: Literal[
-        "image", "image_edit", "video", "element", "storyboard", "keyframe", "motion", "chat", "enhancer", "folder"
+        "image",
+        "image_edit",
+        "video",
+        "element",
+        "storyboard",
+        "keyframe",
+        "motion",
+        "chat",
+        "enhancer",
+        "folder",
+        "audio",
     ]
     icon: Optional[str] = None
     color: Optional[str] = None

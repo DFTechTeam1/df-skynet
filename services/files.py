@@ -22,7 +22,7 @@ from services.mysql.model import (
     DfEngineGenerationResults,
     DfEngineUploadFiles,
 )
-from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.mysql.model.df_engine_upload_files import UPLOAD_FOLDER_TYPES, UploadFileTypes
 from services.mysql.model.entertainment_task_songs import EntertainmentTaskSongs
 from services.redis import delete_pattern, invalidate_project_files
 from utils import local_time
@@ -259,10 +259,10 @@ def format_file_tree_refactored(
     project_root = next(iter(roots), project_root)  # real data wins over the computed root (env segment may differ)
     if project_root:  # always return the full skeleton, even when only uploads or only generations exist
         for scope in ("upload", "generated"):
-            for kind in ("images", "videos"):
+            for kind in ("images", "videos", *(("others",) if scope == "upload" else ())):
                 node(f"{project_root}/{scope}/{kind}", 2)
     # fixed layout whichever side has data: project -> generated, upload -> images, videos (deeper levels keep their order)
-    fixed = {"generated": 0, "upload": 1, "images": 0, "videos": 1}
+    fixed = {"generated": 0, "upload": 1, "images": 0, "videos": 1, "others": 2}
     for path, folder in nodes.items():
         if len(path.split("/")) <= 4:
             folder.children.sort(key=lambda child: fixed.get(child.name, len(fixed)))
@@ -330,6 +330,11 @@ async def resolve_files(
         return [found[uid] for uid in uids], {"id": None, "is_song": False, "project_id": project_ids.pop()}
     project_task = await get_project_task(ctx, task_id=task_id, song_id=song_id)
     return [found[uid] for uid in uids], project_task
+
+
+def upload_file_type(path: str) -> UploadFileTypes:
+    """The type a file saved at `path` is flagged with, from its `upload/<images|videos|others>` folder."""
+    return UPLOAD_FOLDER_TYPES.get(next(iter(folder_scope(path)[1:]), ""), UploadFileTypes.image)
 
 
 def folder_scope(path: str) -> tuple[str, ...]:

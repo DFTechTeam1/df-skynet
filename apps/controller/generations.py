@@ -82,6 +82,7 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generations import GENERATION_KIND_ICON_COLOR, GenerationKinds, GenerationStatuses
 from services.mysql.model.df_engine_model_options import ModelUsageTypes
+from services.mysql.model.df_engine_upload_files import UploadFileTypes
 from services.mysql.model.projects import PROJECT_STATUS_ONGOING
 from services.mysql.model.transfer_team_members import TRANSFER_STATUS_APPROVED
 from services.openrouter import GUARDRAIL_INSTRUCTION, call_prompt_guardrail
@@ -148,7 +149,9 @@ class GenerationsController(CoreDependencies):
                 )
                 await overlay_favourites(ctx, generated_docs, user_id)
                 generated_files = [GeneratedFile(**doc) for doc in generated_docs]
-                uploaded_files = [UploadedFile(**doc) for doc in uploaded_docs if doc["kind"] in ("image", "video")]
+                uploaded_files = [
+                    UploadedFile(**doc) for doc in uploaded_docs if doc["kind"] in ("image", "video", "audio")
+                ]
             else:
                 generations = await self.generation_result_repo.get_picker_files(project_id, user_id, my_task)
                 uploads = await self.uploaded_file_repo.get_picker_files(project_id, user_id, my_task)
@@ -157,9 +160,10 @@ class GenerationsController(CoreDependencies):
 
             response.data = [
                 ReferencePicker(type="Image Generations", files=[f for f in generated_files if f.kind != "video"]),
-                ReferencePicker(type="Image Uploads", files=[f for f in uploaded_files if f.kind != "video"]),
+                ReferencePicker(type="Image Uploads", files=[f for f in uploaded_files if f.kind == "image"]),
                 ReferencePicker(type="Video Generations", files=[f for f in generated_files if f.kind == "video"]),
                 ReferencePicker(type="Video Uploads", files=[f for f in uploaded_files if f.kind == "video"]),
+                ReferencePicker(type="Audio Uploads", files=[f for f in uploaded_files if f.kind == "audio"]),
                 ReferencePicker(type="Elements", files=[]),
             ]
             logging.info(
@@ -598,12 +602,19 @@ class GenerationsController(CoreDependencies):
                     reference_errors[f"references.{ref.position}"] = [f"reference_{ref.type}_not_found"]
                 elif row["kind"] == GenerationKinds.video:
                     reference_errors[f"references.{ref.position}"] = ["reference_video_not_allowed"]
+                elif row["kind"] == UploadFileTypes.audio:  # only a video generation can take audio
+                    reference_errors[f"references.{ref.position}"] = ["reference_audio_not_allowed"]
                 elif row["kind"] not in IMAGE_KINDS:
                     reference_errors[f"references.{ref.position}"] = [f"reference_{ref.type}_not_image"]
             if reference_errors:
                 only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                only_audio = all(keys == ["reference_audio_not_allowed"] for keys in reference_errors.values())
                 raise DataValidationError(
-                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    message="video_references_not_allowed"
+                    if only_videos
+                    else "audio_references_not_allowed"
+                    if only_audio
+                    else "reference_check_failed",
                     error=reference_errors,
                 )
 
@@ -1287,7 +1298,13 @@ class GenerationsController(CoreDependencies):
                 )
 
             generation_model = await self.model_option_repo.get_model(
-                columns=(DfEngineModelOptions.id, DfEngineModelOptions.model_id, *capabilities, *extra_columns),
+                columns=(
+                    DfEngineModelOptions.id,
+                    DfEngineModelOptions.model_id,
+                    DfEngineModelOptions.architecture,
+                    *capabilities,
+                    *extra_columns,
+                ),
                 filters=(
                     DfEngineModelOptions.uid == str(schema.model_uid),
                     DfEngineModelOptions.type == usage_type,
@@ -1365,6 +1382,11 @@ class GenerationsController(CoreDependencies):
                 "generated": {item["uid"]: item for item in reference_results},
             }
             reference_errors = {}
+            # audio goes to video generations only, and only to a model that lists `audio` as an input
+            audio_ok = schema.type == "video" and "audio" in (
+                (generation_model.get("architecture") or {}).get("input_modalities") or []
+            )
+            video_kinds = (*VIDEO_REFERENCE_KINDS, *((UploadFileTypes.audio,) if audio_ok else ()))
             for error_key, ref in media:
                 if ref.type == "diva":
                     continue
@@ -1372,18 +1394,25 @@ class GenerationsController(CoreDependencies):
                 if row is None:
                     reference_errors[error_key] = [f"reference_{ref.type}_not_found"]
                 elif row["kind"] not in (
-                    VIDEO_REFERENCE_KINDS
-                    if schema.type == "video" and error_key.startswith("references.")
-                    else IMAGE_KINDS
+                    video_kinds if schema.type == "video" and error_key.startswith("references.") else IMAGE_KINDS
                 ):
                     video_in_image = schema.type == "image" and row["kind"] == GenerationKinds.video
-                    reference_errors[error_key] = [
-                        "reference_video_not_allowed" if video_in_image else f"reference_{ref.type}_not_image"
-                    ]
+                    if row["kind"] == UploadFileTypes.audio:  # audio is for video generations only
+                        error = (
+                            "reference_audio_not_allowed" if schema.type == "image" else "reference_audio_not_supported"
+                        )
+                    else:
+                        error = "reference_video_not_allowed" if video_in_image else f"reference_{ref.type}_not_image"
+                    reference_errors[error_key] = [error]
             if reference_errors:
                 only_videos = all(keys == ["reference_video_not_allowed"] for keys in reference_errors.values())
+                only_audio = all(keys == ["reference_audio_not_allowed"] for keys in reference_errors.values())
                 raise DataValidationError(
-                    message="video_references_not_allowed" if only_videos else "reference_check_failed",
+                    message="video_references_not_allowed"
+                    if only_videos
+                    else "audio_references_not_allowed"
+                    if only_audio
+                    else "reference_check_failed",
                     error=reference_errors,
                 )
 
@@ -1664,6 +1693,7 @@ class GenerationsController(CoreDependencies):
             # then generations.
             image_urls = []
             video_urls: set[str] = set()
+            audio_urls: set[str] = set()
             for ref in sorted(schema.references, key=lambda ref: ("diva", "upload", "generated").index(ref.type)):
                 if ref.type == "diva":
                     image_urls.append(str(ref.diva_url))
@@ -1672,6 +1702,8 @@ class GenerationsController(CoreDependencies):
                     image_urls.append(await media_url(row, temp_files))
                     if row["kind"] == GenerationKinds.video:
                         video_urls.add(image_urls[-1])
+                    elif row["kind"] == UploadFileTypes.audio:
+                        audio_urls.add(image_urls[-1])
 
             frame_images = []
             for frame in schema.frame_images:
@@ -1689,6 +1721,7 @@ class GenerationsController(CoreDependencies):
                 schema.type,
                 frame_images,
                 video_urls=video_urls,
+                audio_urls=audio_urls,
             )
 
             # Draw the color image only now that the request is accepted, and add it as the other frame

@@ -67,8 +67,8 @@ def generation_qualifies(result: DfEngineGenerationResults) -> bool:
 
 
 def upload_qualifies(file: DfEngineUploadFiles) -> bool:
-    """Image and video uploads are indexed (no folders)."""
-    return file.type in (UploadFileTypes.image, UploadFileTypes.video)
+    """Image, video and audio uploads are indexed (no folders)."""
+    return file.type in (UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio)
 
 
 def build_generation_doc(result: DfEngineGenerationResults) -> dict[str, Any]:
