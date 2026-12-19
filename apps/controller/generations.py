@@ -1416,6 +1416,19 @@ class GenerationsController(CoreDependencies):
                     error=reference_errors,
                 )
 
+            # Providers reject audio on its own: it has to go with an image or video (a frame counts too)
+            kinds = [
+                reference_rows[ref.type][str(ref.file_uid)]["kind"] for ref in schema.references if ref.type != "diva"
+            ]
+            if UploadFileTypes.audio in kinds and not schema.frame_images:
+                has_visual = any(ref.type == "diva" for ref in schema.references) or any(
+                    kind != UploadFileTypes.audio for kind in kinds
+                )
+                if not has_visual:
+                    raise DataValidationError(
+                        message="audio_reference_needs_visual", error={"references": ["audio_reference_needs_visual"]}
+                    )
+
             logging.info(f"{log_prefix} parameters, references and frames valid")
 
             # Pick the API key to charge: the user's own, then the transfer requester's,

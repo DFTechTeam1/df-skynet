@@ -37,6 +37,7 @@ class GenerationsMessage:
             "reference_check_failed": "Beberapa file yang dilampirkan (referensi atau frame) tidak dapat dipakai untuk pembuatan ini. Lihat alasan pada setiap item yang ditandai, lalu hapus atau ganti dan coba lagi.",
             "video_references_not_allowed": "Video tidak dapat digunakan sebagai referensi saat membuat atau mengedit gambar. Hapus video tersebut atau pilih gambar.",
             "audio_references_not_allowed": "Audio hanya dapat dilampirkan saat membuat video. Hapus file audio atau pilih gambar.",
+            "audio_reference_needs_visual": "Audio tidak dapat menjadi satu-satunya referensi. Tambahkan minimal satu referensi gambar atau video bersama audio.",
             "reference_audio_not_allowed": "File ini adalah audio. Hanya pembuatan video yang dapat memakai audio.",
             "reference_audio_not_supported": "Model ini tidak menerima referensi audio. Pilih model yang mendukung audio, atau hapus file audio.",
             "reference_video_not_allowed": "File ini adalah video. Silakan pilih gambar.",
