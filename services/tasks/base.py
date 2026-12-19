@@ -12,6 +12,7 @@ from celery.utils.time import get_exponential_backoff_interval
 from log import logging
 from services.celery_app import celery_app
 from services.frame_reference_color import cleanup_generation
+from services.image_compress import remove_temp_files
 from services.mysql import get_sync_db
 from services.mysql.model import DfEngineGenerations, DfEngineQueues, ProjectSongLists, ProjectTasks, Projects
 from services.mysql.model.df_engine_generations import GenerationStatuses
@@ -194,6 +195,11 @@ def _release_reupload_lock(generation_id: int) -> None:
         logging.exception(f"failed to release reupload lock generation_id={generation_id}")
 
 
+POLLING_STATUSES = (
+    "pending",
+    "in_progress",
+)  # a video job still running: the provider may not have read its images yet
+
 MAX_REDELIVERIES = 3  # same task id + same attempt logged `started` this many times = worker keeps dying on it
 
 
@@ -275,6 +281,8 @@ class GenerationTask(celery_app.Task):
             broadcast_generation_status(project_uid, task_uid, user_id, gid, "retry", error=str(exc))
 
     def on_success(self, retval: Any, task_id: str, args: tuple, kwargs: dict) -> None:
+        if not (isinstance(retval, dict) and retval.get("status") in POLLING_STATUSES):
+            remove_temp_files(kwargs.get("temp_files"))  # the request is finished: the smaller image copies go
         _release_reupload_lock(args[0] if args else kwargs["generation_id"])
         log_queue(
             generation_id=args[0] if args else kwargs["generation_id"],
@@ -290,6 +298,7 @@ class GenerationTask(celery_app.Task):
         if isinstance(exc, Retry):
             return
 
+        remove_temp_files(kwargs.get("temp_files"))
         detail = (
             {
                 "source": exc.source,

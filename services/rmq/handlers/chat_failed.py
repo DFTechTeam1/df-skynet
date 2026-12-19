@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from apps.secret import DB_ASYNC_URL
 from log import logging
 from middlewares.lang import resolve_message
+from services.image_compress import remove_temp_files
 from services.mysql import make_session
 from services.mysql.model import DfEngineApiKeys, DfEngineChatAssistants
 from services.slack_message import notify_chat_failed
@@ -23,6 +24,7 @@ def is_duplicate_reply(exc: Exception) -> bool:
 
 
 async def mark_chat_failed(payload: dict[str, Any], exc: Exception) -> None:
+    remove_temp_files(payload.get("temp_files"))  # gave up: no retry will need the smaller image copies
     # A POST or transfer compaction has no user message waiting
     if payload.get("compact_type") in (COMPACT_POST, COMPACT_TRANSFER) or "chat_id" not in payload:
         return

@@ -54,7 +54,8 @@ from services.compacting import (
     is_locked,
 )
 from utils import local_time
-from utils.formatter import format_udin_url, format_user_employees
+from services.image_compress import media_url, remove_temp_files
+from utils.formatter import format_user_employees
 from services.mysql import query
 from services.mysql.model.df_engine_generations import GenerationKinds
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
@@ -318,6 +319,7 @@ class ChatAssistantsController(CoreDependencies):
         generated_results = None
         attachment_errors = None
         chat_assistant_settings = None
+        temp_files: list[str] = []  # smaller copies of big images, deleted when the answer is done
         log_prefix = f"[chat-assistant:new] user={self.user['user_id']} project={project_uid} menu={schema.menu_uid}"
 
         try:
@@ -675,7 +677,7 @@ class ChatAssistantsController(CoreDependencies):
 
             # Merge both sources into one list; `type` keeps them distinguishable.
             user_attachments = [
-                {**f, "type": attachment_type, "path": format_udin_url(f["path"])}  # type: ignore
+                {**f, "type": attachment_type, "path": await media_url(f, temp_files)}  # type: ignore
                 for attachment_type, files in (("upload", uploaded_files), ("generated", generated_results))
                 for f in files or []
             ]
@@ -827,6 +829,7 @@ class ChatAssistantsController(CoreDependencies):
                 "chat_id": user_chat.id,
                 "chat_uid": user_chat.uid,
                 "user_id": self.user["user_id"],
+                "temp_files": temp_files,
                 "attachments": [
                     {
                         "uid": a["uid"],
@@ -856,8 +859,10 @@ class ChatAssistantsController(CoreDependencies):
                 raise
             response.data = new_session.uid
         except BaseError:
+            remove_temp_files(temp_files)  # never queued: nobody else will delete them
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(traceback.format_exc())
             raise ServiceError()
         return response
@@ -1224,6 +1229,7 @@ class ChatAssistantsController(CoreDependencies):
         project_setting = None
         project_api_key = None
         prompt_validations = []
+        temp_files: list[str] = []  # smaller copies of big images, deleted when the answer is done
         log_prefix = f"[chat-assistant:resend] user={self.user['user_id']} session={session_uid} chat={chat_uid}"
         try:
             session = await self.chat_session_repo.get_chat_session(
@@ -1585,6 +1591,11 @@ class ChatAssistantsController(CoreDependencies):
             # The model sees the conversation as it was right before the failed message (later messages are left out).
             rows_before = [row for row in history_rows if row["id"] < target["id"]]
             target_files = [ChatAttachment.format(ref["attachment"]) for ref in target["chat_references"]]
+            # What the provider downloads: the file itself, or a smaller copy of a big image
+            target_urls = [
+                await media_url(ref["attachment"]["upload_file"] or ref["attachment"]["generation_result"], temp_files)
+                for ref in target["chat_references"]
+            ]
 
             # A video needs a model that reads video; a model that doesn't list its modalities is let through
             if any(is_video(file.path) for file in target_files):
@@ -1656,7 +1667,7 @@ class ChatAssistantsController(CoreDependencies):
             user_message = Message.build(
                 "user",
                 target["content"],
-                [Attachment(uid=a.uid, url=a.path, source=a.type) for a in target_files],  # type: ignore
+                [Attachment(uid=a.uid, url=url, source=a.type) for a, url in zip(target_files, target_urls)],  # type: ignore
             ).to_payload()
             guardrail_messages = []
             if prompt_validations:
@@ -1681,6 +1692,7 @@ class ChatAssistantsController(CoreDependencies):
                 "session_uid": str(session_uid),
                 "chat_id": user_chat.id,
                 "chat_uid": user_chat.uid,
+                "temp_files": temp_files,
                 "attachments": [
                     {
                         "uid": ((ref["attachment"]["upload_file"] or ref["attachment"]["generation_result"])["uid"]),
@@ -1708,8 +1720,10 @@ class ChatAssistantsController(CoreDependencies):
                 raise
             response.data = user_chat_uid
         except BaseError:
+            remove_temp_files(temp_files)  # never queued: nobody else will delete them
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(traceback.format_exc())
             raise ServiceError()
         return response

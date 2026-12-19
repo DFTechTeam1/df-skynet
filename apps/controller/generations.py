@@ -90,7 +90,8 @@ from services.search.query import search_project_files, search_task_generations
 from services.tasks.image_generation import image_generation
 from services.tasks.video_generation import video_generation
 from utils import local_time
-from utils.formatter import format_datetime, format_udin_url, format_user_employees
+from services.image_compress import media_url, remove_temp_files
+from utils.formatter import format_datetime, format_user_employees
 from utils.serializer import serialize
 from validations.model import (
     validate_image_generation_parameter,
@@ -214,6 +215,7 @@ class GenerationsController(CoreDependencies):
         global_project_settings = None
         assistant_model = None
         queued_generation_uid = None  # set once the job is queued, so a later failure is easy to spot in the logs
+        temp_files: list[str] = []  # smaller copies of big images; the worker deletes them once it is done
         log_prefix = f"[image-edit] user={user_id} file_uid={file_uid} source={schema.source}"
         try:
             logging.info(
@@ -233,6 +235,8 @@ class GenerationsController(CoreDependencies):
                             DfEngineUploadFiles.task_id,  # type: ignore
                             DfEngineUploadFiles.song_id,  # type: ignore
                             DfEngineUploadFiles.path,  # type: ignore
+                            DfEngineUploadFiles.uid,  # type: ignore
+                            DfEngineUploadFiles.size,  # type: ignore
                         ),
                         selectinload(DfEngineUploadFiles.project).options(  # type: ignore
                             load_only(Projects.status, Projects.project_class_id),  # type: ignore
@@ -276,6 +280,8 @@ class GenerationsController(CoreDependencies):
                             DfEngineGenerationResults.generation_id,  # type: ignore
                             DfEngineGenerationResults.parent_id,  # type: ignore
                             DfEngineGenerationResults.path,  # type: ignore
+                            DfEngineGenerationResults.uid,  # type: ignore
+                            DfEngineGenerationResults.size,  # type: ignore
                         ),
                         selectinload(DfEngineGenerationResults.generation).options(  # type: ignore
                             load_only(
@@ -556,6 +562,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineUploadFiles.uid,
                         DfEngineUploadFiles.type.label("kind"),  # type: ignore
                         DfEngineUploadFiles.path,
+                        DfEngineUploadFiles.size,
                     ),
                     filters=(DfEngineUploadFiles.uid.in_(upload_uids),),  # type: ignore
                     fetch_one=False,
@@ -568,6 +575,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineGenerationResults.id,
                         DfEngineGenerationResults.uid,
                         DfEngineGenerationResults.path,
+                        DfEngineGenerationResults.size,
                         DfEngineGenerations.kind,
                     ),
                     joins=(DfEngineGenerationResults.generation,),
@@ -833,14 +841,14 @@ class GenerationsController(CoreDependencies):
                     raise rejection
 
             # Build the image URLs for the model: the source first, then the references in order
-            image_urls = [format_udin_url(target_file["path"])]
+            image_urls = [await media_url(target_file, temp_files)]
             upload_reference_ids, generated_reference_ids = [], []
             for ref in extra_references:
                 if ref.type == "diva":
                     image_urls.append(str(ref.diva_url))
                     continue
                 row = reference_rows[ref.type][str(ref.file_uid)]
-                image_urls.append(format_udin_url(row["path"]))
+                image_urls.append(await media_url(row, temp_files))
                 (upload_reference_ids if ref.type == "upload" else generated_reference_ids).append(row["id"])
 
             # Combine the user's prompt, the feature prompts and the focus area
@@ -903,7 +911,9 @@ class GenerationsController(CoreDependencies):
                 user_id,
                 headers={"Authorization": f"Bearer {project_api_key['key']}"},
                 payload=payload,
+                temp_files=temp_files,
             )
+            temp_files.clear()  # queued: the worker owns the copies now
             queued_generation_uid = str(generation.uid)
             logging.info(f"{log_prefix} job queued generation_uid={queued_generation_uid}")
 
@@ -967,10 +977,12 @@ class GenerationsController(CoreDependencies):
                 f"{log_prefix} completed generation_uid={queued_generation_uid} parent_id={target_file['parent_id']}"
             )
         except BaseError as e:
+            remove_temp_files(temp_files)  # empty once the job is queued
             log = logging.error if e.status_code >= 500 else logging.warning
             log(f"{log_prefix} rejected status={e.status_code} reason={e.message} context={e.context} error={e.error}")
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(
                 f"{log_prefix} failed queued_generation_uid={queued_generation_uid} "
                 f"(if set, the job is already queued)\n{traceback.format_exc()}"
@@ -1014,6 +1026,7 @@ class GenerationsController(CoreDependencies):
         global_project_settings = None
         assistant_model = None
         queued_generation_uid = None  # set once the job is queued, so a later failure is easy to spot in the logs
+        temp_files: list[str] = []  # smaller copies of big images; the worker deletes them once it is done
         log_prefix = f"[generate] user={user_id} task_uid={task_uid} type={schema.type}"
         try:
             logging.info(
@@ -1323,6 +1336,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineUploadFiles.uid,
                         DfEngineUploadFiles.type.label("kind"),  # type: ignore
                         DfEngineUploadFiles.path,
+                        DfEngineUploadFiles.size,
                     ),
                     filters=(DfEngineUploadFiles.uid.in_(upload_uids),),  # type: ignore
                     fetch_one=False,
@@ -1335,6 +1349,7 @@ class GenerationsController(CoreDependencies):
                         DfEngineGenerationResults.id,
                         DfEngineGenerationResults.uid,
                         DfEngineGenerationResults.path,
+                        DfEngineGenerationResults.size,
                         DfEngineGenerations.kind,
                     ),
                     joins=(DfEngineGenerationResults.generation,),
@@ -1654,7 +1669,7 @@ class GenerationsController(CoreDependencies):
                     image_urls.append(str(ref.diva_url))
                 else:
                     row = reference_rows[ref.type][str(ref.file_uid)]
-                    image_urls.append(format_udin_url(row["path"]))
+                    image_urls.append(await media_url(row, temp_files))
                     if row["kind"] == GenerationKinds.video:
                         video_urls.add(image_urls[-1])
 
@@ -1663,7 +1678,7 @@ class GenerationsController(CoreDependencies):
                 if frame.type == "diva":
                     frame_url = str(frame.diva_url)
                 else:
-                    frame_url = format_udin_url(reference_rows[frame.type][str(frame.file_uid)]["path"])
+                    frame_url = await media_url(reference_rows[frame.type][str(frame.file_uid)], temp_files)
                 frame_images.append({"frame_type": frame.frame_type, "image": frame_url})
 
             payload = parse_openrouter_payload(
@@ -1700,7 +1715,9 @@ class GenerationsController(CoreDependencies):
                 user_id,
                 headers={"Authorization": f"Bearer {project_api_key['key']}"},
                 payload=payload,
+                temp_files=temp_files,
             )
+            temp_files.clear()  # queued: the worker owns the copies now
             queued_generation_uid = str(generation.uid)
             logging.info(f"{log_prefix} job queued generation_uid={queued_generation_uid}")
 
@@ -1760,10 +1777,12 @@ class GenerationsController(CoreDependencies):
             await set_json(self.redis, cache_key.generation_detail(user_id, str(record["uid"])), response.data)
             logging.info(f"{log_prefix} completed generation_uid={queued_generation_uid}")
         except BaseError as e:
+            remove_temp_files(temp_files)  # empty once the job is queued
             log = logging.error if e.status_code >= 500 else logging.warning
             log(f"{log_prefix} rejected status={e.status_code} reason={e.message} context={e.context} error={e.error}")
             raise
         except Exception:
+            remove_temp_files(temp_files)
             logging.error(
                 f"{log_prefix} failed queued_generation_uid={queued_generation_uid} "
                 f"(if set, the job is already queued)\n{traceback.format_exc()}"

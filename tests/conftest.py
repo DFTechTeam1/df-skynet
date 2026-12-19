@@ -49,6 +49,16 @@ def app():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_slack(monkeypatch):
+    """Every Slack alert goes through the ERP backend login in `LOGIN_URL`. With it blanked, both senders return before
+    any request, so a test run never posts to the real Slack channel. A test of the senders sets its own values."""
+    from services import slack_message, slack_notifier
+
+    for module in (slack_message, slack_notifier):
+        monkeypatch.setattr(module, "LOGIN_URL", "")
+
+
+@pytest.fixture(autouse=True)
 def _reset_rate_limiter():
     """`rate_limit()` builds one `RateLimiter` (and its `KeyedBucketFactory`)
     per controller class at import time, shared for the life of the process —

@@ -339,7 +339,7 @@ def build_workbook(year: int, month: int, data: dict[str, Any]) -> bytes:
                     wrap_text=True, vertical="top"
                 )
                 wp.cell(row=row, column=3, value=m["sent_at"]).number_format = DATE
-                wp.cell(row=row, column=4, value=m["model"])  # user rows have no model
+                wp.cell(row=row, column=4, value=m.get("model"))  # user rows have no model
                 wp.cell(row=row, column=1).alignment = Alignment(vertical="top")
                 row += 1
         for letter, w in (("A", 14), ("B", 110), ("C", 17), ("D", 30)):
