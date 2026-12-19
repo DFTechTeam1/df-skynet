@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import UUID
+import asyncio
 import traceback
 from fastapi import status
 from sqlalchemy import select, update
@@ -9,7 +10,7 @@ from sqlalchemy.orm import load_only, selectinload
 from error import AuthorizationError, DataNotFoundError, DataValidationError, ServiceError
 from log import logging
 from middlewares.lang import current_lang
-from schemas.format.openrouter import Attachment, Message, is_video
+from schemas.format.openrouter import Attachment, Message, is_audio, is_video, unsupported_media
 from schemas.payload.chat_assistants import ContinueSessionPayload
 from schemas.payload.feature_management import FeatureTypes
 from services.chat_project_access import ProjectAccess, ProjectChatAccess, load_admin_settings
@@ -30,6 +31,7 @@ from services.mysql.model import (
 )
 from services.mysql.model.df_engine_generations import GenerationKinds, DfEngineGenerations
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.slack_message import notify_chat_failed
 from services.pusher import send_chat_insertion, send_max_conversation_reached
 from services.repository.admin_settings import AdminSettingRepository
 from services.repository.chat_sessions import ChatSessionRepository
@@ -46,7 +48,7 @@ from static.variables.chat_assistant import (
     PROMPT_VALIDATION_INSTRUCTION,
 )
 from utils import local_time
-from utils.formatter import format_udin_url
+from services.image_compress import media_url, remove_temp_files
 
 CHAT_GUARDRAIL_TYPES = ["prompt_injection", "nfsw", "chat_assistant"]
 SOURCEABLE_TYPES = {"upload": DfEngineUploadFiles.__name__, "generated": DfEngineGenerationResults.__name__}
@@ -76,9 +78,17 @@ class ContinueChatService:
         self.uploaded_file_repo = UploadedFileRepository(db)
         self.generation_result_repo = GenerationResultRepository(db)
         self.model_option_repo = ModelOptionRepository(db)
+        self.temp_files: list[str] = []  # smaller copies of big images, deleted when the answer is done
 
     async def run(self, schema: ContinueSessionPayload) -> str:
         """Returns the uid of the user message that was stored."""
+        try:
+            return await self._run(schema)
+        except BaseException:
+            remove_temp_files(self.temp_files)  # never queued: nobody else will delete them
+            raise
+
+    async def _run(self, schema: ContinueSessionPayload) -> str:
         await self._lock_session()
         session = await self._load_session()
         settings = await self._load_settings()
@@ -268,7 +278,7 @@ class ContinueChatService:
             uploaded_files = await self.uploaded_file_repo.get_uploaded_file(
                 filters=(
                     DfEngineUploadFiles.uid.in_(uploaded_files),  # type: ignore
-                    DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video]),  # type: ignore
+                    DfEngineUploadFiles.type.in_([UploadFileTypes.image, UploadFileTypes.video, UploadFileTypes.audio]),  # type: ignore
                 ),
                 raise_if_null=False,
                 fetch_one=False,
@@ -304,22 +314,23 @@ class ContinueChatService:
 
         # Merge both sources into one list; `type` keeps them distinguishable.
         user_attachments = [
-            {**f, "type": attachment_type, "path": format_udin_url(f["path"])}  # type: ignore
+            {**f, "type": attachment_type, "path": await media_url(f, self.temp_files)}  # type: ignore
             for attachment_type, files in (("upload", uploaded_files), ("generated", generated_results))
             for f in files or []
         ]
 
         # A video needs a model that reads video; a model that doesn't list its modalities is let through
-        if any(is_video(a["path"]) for a in user_attachments):
+        if any(is_video(a["path"]) or is_audio(a["path"]) for a in user_attachments):
             model_option = await self.model_option_repo.get_model(
                 columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                 filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
                 raise_if_null=False,
             )
             modalities = ((model_option or {}).get("architecture") or {}).get("input_modalities")
-            if modalities and "video" not in modalities:
-                logging.warning(f"{self.log_prefix} assistant model can't read video: modalities={modalities}")
-                raise DataValidationError(message="chat_assistant_video_not_supported")
+            missing = unsupported_media([a["path"] for a in user_attachments], modalities)
+            if missing:
+                logging.warning(f"{self.log_prefix} assistant model can't read {missing}: modalities={modalities}")
+                raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
         return user_attachments
 
     def _check_attachment_limit(
@@ -496,6 +507,7 @@ class ContinueChatService:
             "chat_id": user_chat.id,
             "chat_uid": user_chat.uid,
             "generate_prompt": schema.generate_prompt,
+            "temp_files": self.temp_files,
             "attachments": [
                 {"uid": a["uid"], "id": a["id"], "sourceable_type": SOURCEABLE_TYPES[a["type"]]}
                 for a in user_attachments
@@ -513,8 +525,9 @@ class ContinueChatService:
         # PRE compaction first; the compact consumer hands the message over to the chat queue afterwards
         try:
             await publish_message({**rmq_message, "compact_type": COMPACT_PRE}, COMPACT_QUEUE_NAME)
-        except ServiceError:
+        except ServiceError as exc:
             # The row is saved but never queued: fail it now so the user can resend, not wait for the reaper
+            await asyncio.to_thread(notify_chat_failed, rmq_message, exc)
             await self.db.execute(
                 update(DfEngineChatAssistants)
                 .where(DfEngineChatAssistants.id == user_chat.id)  # type: ignore

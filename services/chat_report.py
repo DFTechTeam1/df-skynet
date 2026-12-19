@@ -22,6 +22,7 @@ from services.mysql.model import (
     DfEngineChatSessions,
     DfEngineFeaturePromptMappings,
     DfEngineFeatures,
+    DfEngineModelOptions,
     DfEnginePromptTemplates,
     Employees,
     Projects,
@@ -154,7 +155,10 @@ class ChatReportService:
         messages = (
             (
                 await self.db.execute(
-                    select(CHAT.session_id, CHAT.role, CHAT.content, CHAT.sent_at)
+                    select(
+                        CHAT.session_id, CHAT.role, CHAT.content, CHAT.sent_at, DfEngineModelOptions.name.label("model")
+                    )  # type: ignore
+                    .outerjoin(DfEngineModelOptions, DfEngineModelOptions.id == CHAT.model_id)  # type: ignore
                     .where(CHAT.session_id.in_(ids), CHAT.role.in_(["user", "assistant"]), *in_month)  # type: ignore
                     .order_by(CHAT.session_id, CHAT.id)
                 )
@@ -319,13 +323,13 @@ def build_workbook(year: int, month: int, data: dict[str, Any]) -> bytes:
         wp = wb.create_sheet(sheet_name(person, taken))
         wp["A1"] = person
         wp["A1"].font = Font(bold=True, size=14, color="1E3A5F")
-        for i, h in enumerate(["Role", "Message", "Sent"], 1):
+        for i, h in enumerate(["Role", "Message", "Sent", "Model"], 1):
             c = wp.cell(row=3, column=i, value=h)
             c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD_FILL
         row = 4
         for s in chats:
             c = wp.cell(row=row, column=1, value=f"{s['project']} - {s['topic']} ({s['created_at']:%Y-%m-%d})")
-            for col in range(1, 4):
+            for col in range(1, 5):
                 wp.cell(row=row, column=col).fill = BAND_FILL
             c.font = Font(bold=True)
             row += 1
@@ -335,9 +339,10 @@ def build_workbook(year: int, month: int, data: dict[str, Any]) -> bytes:
                     wrap_text=True, vertical="top"
                 )
                 wp.cell(row=row, column=3, value=m["sent_at"]).number_format = DATE
+                wp.cell(row=row, column=4, value=m.get("model"))  # user rows have no model
                 wp.cell(row=row, column=1).alignment = Alignment(vertical="top")
                 row += 1
-        for letter, w in (("A", 14), ("B", 110), ("C", 17)):
+        for letter, w in (("A", 14), ("B", 110), ("C", 17), ("D", 30)):
             wp.column_dimensions[letter].width = w
         wp.freeze_panes = "A4"
     out = BytesIO()

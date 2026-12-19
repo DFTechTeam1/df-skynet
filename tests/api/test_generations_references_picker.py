@@ -74,6 +74,7 @@ async def test_returns_flat_sections_with_uploads_and_generations(authed_client,
         "Image Uploads",
         "Video Generations",
         "Video Uploads",
+        "Audio Uploads",
         "Elements",
     ]
 

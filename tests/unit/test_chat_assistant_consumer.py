@@ -225,6 +225,13 @@ async def test_a_provider_error_is_shown_as_openrouter_wrote_it(run):
 
 
 @pytest.mark.asyncio
+async def test_a_flat_raw_message_beats_the_generic_one(run):
+    body = {"error": {"message": "Provider returned error", "metadata": {"raw": {"message": "image exceeds 5 MB"}}}}
+    out = await run(None, body=body, chat_uid="c-uid")
+    assert out.reply.content == "image exceeds 5 MB"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_message_does_not_use_up_the_yes(run):
     out = await run(None, body={"error": {"message": "boom"}}, generate_prompt=True)
     assert out.pushes[0][0] == "failed"

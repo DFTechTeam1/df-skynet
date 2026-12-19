@@ -28,6 +28,7 @@ class ChatAssistantsMessage:
             "chat_assistant_confirm_generate_prompt": "Konteks percakapan sudah cukup untuk saya menuliskan prompt. Apakah Anda ingin saya menuliskannya sekarang?",
             "chat_assistant_attachment_limit_reached": "Chat ini dibatasi {max} file berbeda, dan {used} file sudah dikirim. Kamu hanya bisa menambah {remaining} file baru lagi. Hapus file baru yang berlebih, lalu kirim ulang. Memakai ulang file yang sudah dikirim di chat ini tidak mengurangi kuota.",
             "chat_assistant_attachment_limit_full": "Chat ini dibatasi {max} file berbeda, dan {used} file sudah dikirim, jadi kamu tidak bisa menambah file baru. Gunakan file yang sudah dikirim di chat ini, atau mulai chat baru untuk menambah file baru.",
+            "chat_assistant_audio_not_supported": "Model asisten tidak dapat membaca audio. Hapus file audionya, atau minta admin memilih model yang mendukung input audio.",
             "chat_assistant_video_not_supported": "Model asisten tidak dapat membaca video. Hapus videonya, atau minta admin memilih model yang mendukung input video.",
             "chat_assistant_feature_not_configured": "Asisten chat belum diatur. Silakan minta administrator untuk mengaktifkan fitur asisten chat.",
             "enhance_prompt_feature_not_configured": "Pembuatan prompt belum diatur. Silakan minta administrator untuk mengaktifkan fitur enhance prompt.",

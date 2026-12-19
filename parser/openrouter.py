@@ -11,13 +11,14 @@ def parse_openrouter_payload(
     type: Literal["image", "video"],
     frame_images: Optional[list[dict[str, Any]]] = None,
     video_urls: Collection[str] = (),
+    audio_urls: Collection[str] = (),
 ) -> dict[str, Any]:
     """Builds the OpenRouter generation request payload, applying each type's own
     OpenRouter-specific transforms before sending (image: seed/output_compression;
     video: frame_images reshaped into OpenRouter's {frame_type, type, image_url} form).
     `frame_images` is the already-resolved [{frame_type, image}] list (see
     ImageVideoGenerationPayload.frame_images) — not read from `parameter`.
-    The `references` listed in `video_urls` are sent as `video_url` entries, the rest as `image_url`."""
+    The `references` listed in `video_urls` are sent as `video_url` entries, those in `audio_urls` as `audio_url`, the rest as `image_url`."""
     parameter = dict(parameter)
 
     if type == "image":
@@ -37,7 +38,7 @@ def parse_openrouter_payload(
         payload["input_references"] = [
             {"type": kind, kind: {"url": url}}
             for url in references
-            for kind in ("video_url" if url in video_urls else "image_url",)
+            for kind in ("audio_url" if url in audio_urls else "video_url" if url in video_urls else "image_url",)
         ]
 
     logging.info(

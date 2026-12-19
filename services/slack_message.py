@@ -1,8 +1,27 @@
-from typing import Optional
+from typing import Any, Literal, Optional
 from httpx import Timeout
+from sqlalchemy import select
 from apps.secret import ERP_EMAIL, ERP_PASSWORD, LOGIN_URL
 from log import logging
 from services.api_caller import APICaller
+from services.mysql import get_sync_db
+from services.mysql.model import (
+    DfEngineChatAssistants,
+    DfEngineChatSessions,
+    DfEngineGenerations,
+    Employees,
+    ProjectSongLists,
+    ProjectTasks,
+    Projects,
+)
+
+# To add an area: add its name here, then write one notify_*_failed function that passes it to _failure_alert.
+Area = Literal["Generation", "Chat Assistant"]
+
+# Subtitle per generation kind; a kind not listed here shows its raw name.
+PROMPT_SAMPLE = 200  # characters of the user's text shown in a chat alert
+GENERATION_PROMPT_LIMIT = 200  # characters of a generation's prompt shown in an alert, then "..."
+GENERATION_KIND_LABELS = {"image": "Image", "image_edit": "Image edit", "video": "Video"}
 
 
 def send_slack_message(
@@ -61,3 +80,123 @@ def notify_compaction_locked(session_uid: str, project_name: str, user_id: int) 
         ],
         context=["df-engine • chat compaction"],
     )
+
+
+def _failure_alert(
+    area: Area,
+    subtitle: str,
+    where: dict[str, Any],
+    reason: str,
+    footer: str,
+    prompt: str,
+    prompt_limit: int = PROMPT_SAMPLE,
+) -> None:
+    """One failure alert shape for every area: the title names the area, `where` lists the places it happened in
+    (empty values are left out), `prompt` is the user's text (the generation's prompt, or the chat message), shown in
+    its own block cut at `prompt_limit` characters. `reason` says why."""
+    place = "\n".join(f"*{label}:* {value}" for label, value in where.items() if value)
+    sample = " ".join(prompt.split())
+    sections = [
+        place,
+        f"*Prompt:*\n> {sample[:prompt_limit]}{'...' if len(sample) > prompt_limit else ''}",
+        f"*Reason:* {reason[:400]}",
+    ]
+    send_slack_message(
+        title=f"❌ {area} failed - {subtitle}",
+        sections=sections,
+        context=[f"df-engine • {footer}"],
+        section_limit=2000,  # the default 500 would cut the prompt block
+    )
+
+
+def notify_generation_failed(
+    generation_id: int, message: str, source: str, status_code: Optional[int], task_name: str = ""
+) -> None:
+    """A generation (image, image edit or video) ran out of retries. Where = project -> task (or song).
+    Never raises. Udin upload failures have their own alert, so they are skipped here."""
+    if source == "udin":
+        return
+    try:
+        with get_sync_db() as db:
+            row = (
+                db.execute(
+                    select(
+                        DfEngineGenerations.uid.label("uid"),
+                        DfEngineGenerations.kind.label("kind"),
+                        DfEngineGenerations.raw_prompt.label("prompt"),
+                        Projects.name.label("project"),
+                        ProjectTasks.name.label("task"),
+                        ProjectSongLists.name.label("song"),
+                        Employees.nickname.label("user"),
+                    )
+                    .outerjoin(Projects, Projects.id == DfEngineGenerations.project_id)  # type: ignore
+                    .outerjoin(ProjectTasks, ProjectTasks.id == DfEngineGenerations.task_id)  # type: ignore
+                    .outerjoin(ProjectSongLists, ProjectSongLists.id == DfEngineGenerations.song_id)  # type: ignore
+                    .outerjoin(Employees, Employees.user_id == DfEngineGenerations.created_by)  # type: ignore
+                    .where(DfEngineGenerations.id == generation_id)  # type: ignore
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return
+        _failure_alert(
+            "Generation",
+            GENERATION_KIND_LABELS.get(str(row["kind"]), str(row["kind"])),
+            {
+                "Project": row["project"],
+                "Task": row["task"],
+                "Song": row["song"],
+                "User": row["user"],
+                "Generation": row["uid"],
+            },
+            f"[{source}{f' {status_code}' if status_code else ''}] {message}",
+            f"generation {task_name}".strip(),
+            row["prompt"],
+            prompt_limit=GENERATION_PROMPT_LIMIT,
+        )
+    except Exception:
+        logging.exception(f"generation failure alert crashed generation_id={generation_id}")
+
+
+def notify_chat_failed(payload: dict[str, Any], reason: "str | BaseException", subtitle: str = "message") -> None:
+    """A chat message failed: out of retries, could not be queued, blocked by the guardrail, or the model returned an
+    error. Where = project -> session. Never raises. `payload` is the chat queue message: it needs `session_id`,
+    `session_uid` and `user_id`. `subtitle` says which kind of failure it was."""
+    try:
+        with get_sync_db() as db:
+            row = (
+                db.execute(
+                    select(
+                        Projects.name.label("project"),
+                        DfEngineChatSessions.topic.label("topic"),
+                        select(DfEngineChatAssistants.content)
+                        .where(DfEngineChatAssistants.id == payload["chat_id"])  # type: ignore
+                        .scalar_subquery()
+                        .label("prompt"),
+                        select(Employees.nickname)
+                        .where(Employees.user_id == payload["user_id"])
+                        .scalar_subquery()
+                        .label("user"),  # type: ignore
+                    )
+                    .join(Projects, Projects.id == DfEngineChatSessions.project_id)  # type: ignore
+                    .where(DfEngineChatSessions.id == payload["session_id"])  # type: ignore
+                )
+                .mappings()
+                .one()
+            )
+        _failure_alert(
+            "Chat Assistant",
+            subtitle,
+            {
+                "Project": row["project"],
+                "Session UID": payload["session_uid"],
+                "Session name": row["topic"],
+                "User": row["user"],
+            },
+            reason if isinstance(reason, str) else str(reason) or type(reason).__name__,
+            "chat assistant",
+            row["prompt"],
+        )
+    except Exception:
+        logging.exception(f"chat failure alert crashed session_id={payload.get('session_id')}")

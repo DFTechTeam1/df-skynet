@@ -1,3 +1,4 @@
+import asyncio
 import re
 import time
 from decimal import Decimal
@@ -23,6 +24,7 @@ from services.mysql.model import (
 from services.rmq.handlers.chat_context import build_chat_messages
 from services.rmq.handlers.chat_failed import is_duplicate_reply, mark_chat_failed
 from services.pusher import send_chat_assistant, send_chat_insertion
+from services.slack_message import notify_chat_failed
 from utils import local_time
 
 
@@ -225,4 +227,6 @@ async def answer_chat(payload: dict[str, Any], messages: list[dict[str, Any]]) -
     if not is_success or payload.get("generate_prompt"):
         send_chat_insertion("success", payload["session_uid"], payload.get("chat_uid"))
     send_chat_assistant("success" if is_success else "failed", payload["session_uid"], chat_assistant.uid)
+    if not is_success:
+        await asyncio.to_thread(notify_chat_failed, payload, content, "model error")
     return chat_assistant.id if is_success else None

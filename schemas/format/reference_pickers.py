@@ -92,7 +92,9 @@ class UploadedFile(TimezoneMeta, CreatorUpdaterMeta):
 
 
 class ReferencePicker(BaseModel):
-    type: Literal["Image Generations", "Image Uploads", "Video Generations", "Video Uploads", "Elements"] = Field(...)
+    type: Literal[
+        "Image Generations", "Image Uploads", "Video Generations", "Video Uploads", "Audio Uploads", "Elements"
+    ] = Field(...)
     total: int = Field(default=0)
     files: Union[list[GeneratedFile], list[UploadedFile]] = Field(...)
 

@@ -8,7 +8,8 @@ def test_empty_tree_returns_placeholder_skeleton():
     paths = {c["path"]: c for c in tree["children"]}
     assert set(paths) == {f"{root}/upload", f"{root}/generated"}
     kinds = {g["name"] for c in paths.values() for g in c["children"]}
-    assert kinds == {"images", "videos"}
+    assert kinds == {"images", "videos", "others"}
+    assert [g["name"] for g in paths[f"{root}/generated"]["children"]] == ["images", "videos"]  # no generated/others
     assert paths[f"{root}/upload"]["children"][0]["action"]["can_upload_file"] is True
 
 
@@ -44,7 +45,8 @@ def test_tree_order_is_fixed_whichever_side_has_data():
         tree = format_file_tree_refactored(uploaded, generated, 3, root)
         assert [c["name"] for c in tree["children"]] == ["generated", "upload"]
         for child in tree["children"]:
-            assert [g["name"] for g in child["children"]] == ["images", "videos"]
+            expected = ["images", "videos", "others"] if child["name"] == "upload" else ["images", "videos"]
+            assert [g["name"] for g in child["children"]] == expected
 
 
 def test_flash_files_flags_path_down_to_folders_holding_files():
@@ -75,3 +77,22 @@ def test_flash_files_flags_path_down_to_folders_holding_files():
     assert not any(flags(format_file_tree_refactored([], [gen], 3, root)).values())
     flashed = {p for p, v in flags(format_file_tree_refactored([], [gen], 3, root, flash_files=True)).items() if v}
     assert flashed == {root, f"{root}/generated", f"{root}/generated/images"}  # root -> folder holding the file
+
+
+def test_upload_file_type_follows_its_folder():
+    from services.files import upload_file_type
+    from services.mysql.model.df_engine_upload_files import UploadFileTypes as T
+
+    root = "storage/DF-Engine-DEV/Wedding_7b804b30/upload"
+    assert upload_file_type(f"{root}/others/a.mp3") == T.audio
+    assert upload_file_type(f"{root}/others/sub/a.mp3") == T.audio
+    assert upload_file_type(f"{root}/videos/a.mp4") == T.video
+    assert upload_file_type(f"{root}/images/a.png") == T.image
+
+
+def test_moving_between_upload_types_is_out_of_scope():
+    from services.files import folder_scope
+
+    root = "storage/DF-Engine-DEV/Wedding_7b804b30/upload"
+    assert folder_scope(f"{root}/others/a.mp3") != folder_scope(f"{root}/images")
+    assert folder_scope(f"{root}/others/a.mp3") == folder_scope(f"{root}/others/sub")

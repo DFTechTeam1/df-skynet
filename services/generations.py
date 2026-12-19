@@ -3,6 +3,7 @@ import traceback
 from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from log import logging
+from services.image_compress import remove_temp_files
 from services.mysql.model.df_engine_generations import GenerationKinds, GenerationStatuses
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
 
@@ -78,6 +79,7 @@ async def dispatch_generation(db: AsyncSession, generation: Any, task: Any, user
         task.delay(generation.id, user_id, **kwargs)
     except Exception:
         logging.error(traceback.format_exc())
+        remove_temp_files(kwargs.get("temp_files"))
         generation.status = GenerationStatuses.failed
         generation.status_code = 500
         generation.response = json.dumps(

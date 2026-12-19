@@ -3,7 +3,7 @@ class FoldersMessage:
         self.message: dict[str, str] = {
             "folder_not_found": "We couldn't find that folder.",
             "folder_path_not_found": "This folder path doesn't belong to this project. Choose a folder from this project's file tree.",
-            "invalid_upload_path": "Files can only be uploaded into the upload/images or upload/videos folder of this project, or a folder inside them.",
+            "invalid_upload_path": "Files can only be uploaded into the upload/images, upload/videos or upload/others folder of this project, or a folder inside them.",
             "folder_delete_not_permitted": "You don't have permission to delete this folder.",
             "folder_move_not_permitted": "You don't have permission to move this folder.",
             "folder_rename_not_permitted": "You don't have permission to rename this folder.",
