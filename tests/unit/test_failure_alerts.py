@@ -35,8 +35,8 @@ def test_generation_alert_names_area_kind_and_where(monkeypatch):
     assert seen["title"] == "❌ Generation failed - Image edit"
     assert "Paramount" in seen["sections"][0] and "Poster" in seen["sections"][0]
     assert "Song" not in seen["sections"][0]  # empty values are left out
-    assert seen["sections"][1].startswith("*Prompt:*") and seen["sections"][1].endswith("…")
-    assert len(seen["sections"][1].split("> ")[1]) == 1501  # 1500 characters plus the ellipsis
+    assert seen["sections"][1].startswith("*Prompt:*") and seen["sections"][1].endswith("...")
+    assert len(seen["sections"][1].split("> ")[1]) == 203  # 200 characters plus the ellipsis
     assert seen["section_limit"] >= 1600  # the prompt block is not cut by the sender
     assert "[openrouter 502] boom" in seen["sections"][2]
 

@@ -37,6 +37,7 @@ class GenerationsMessage:
             "reference_check_failed": "Some attached files (references or frames) can't be used with this generation. See the reason next to each marked item, then remove or replace it and try again.",
             "video_references_not_allowed": "Videos can't be used as references when creating or editing images. Remove the videos or choose images instead.",
             "audio_references_not_allowed": "Audio can only be attached when creating a video. Remove the audio files or choose images instead.",
+            "audio_reference_needs_visual": "Audio can't be the only reference. Add at least one image or video reference together with the audio.",
             "reference_audio_not_allowed": "This is an audio file. Only video generations can use audio.",
             "reference_audio_not_supported": "This model doesn't accept audio references. Choose a model that supports audio, or remove the audio file.",
             "reference_video_not_allowed": "This is a video. Please choose an image.",

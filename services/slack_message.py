@@ -20,7 +20,7 @@ Area = Literal["Generation", "Chat Assistant"]
 
 # Subtitle per generation kind; a kind not listed here shows its raw name.
 PROMPT_SAMPLE = 200  # characters of the user's text shown in a chat alert
-GENERATION_PROMPT_LIMIT = 1500  # characters of a generation's prompt shown in an alert (Slack allows 2000 per block)
+GENERATION_PROMPT_LIMIT = 200  # characters of a generation's prompt shown in an alert, then "..."
 GENERATION_KIND_LABELS = {"image": "Image", "image_edit": "Image edit", "video": "Video"}
 
 
@@ -98,7 +98,7 @@ def _failure_alert(
     sample = " ".join(prompt.split())
     sections = [
         place,
-        f"*Prompt:*\n> {sample[:prompt_limit]}{'…' if len(sample) > prompt_limit else ''}",
+        f"*Prompt:*\n> {sample[:prompt_limit]}{'...' if len(sample) > prompt_limit else ''}",
         f"*Reason:* {reason[:400]}",
     ]
     send_slack_message(
