@@ -86,6 +86,7 @@ from services.mysql.model.df_engine_upload_files import UploadFileTypes
 from services.mysql.model.projects import PROJECT_STATUS_ONGOING
 from services.mysql.model.transfer_team_members import TRANSFER_STATUS_APPROVED
 from services.openrouter import GUARDRAIL_INSTRUCTION, call_prompt_guardrail
+from services.slack_message import notify_generation_failed
 from services.redis import CacheKeys, delete_pattern, get_json, invalidate_project_files, set_json
 from services.search.query import search_project_files, search_task_generations
 from services.tasks.image_generation import image_generation
@@ -841,6 +842,7 @@ class GenerationsController(CoreDependencies):
                     self.db.add(failed_generation)
                     await self.db.flush()
                     self.db.add(DfEngineGuardrailValidations(sourceable_id=failed_generation.id, **validation_fields))
+                    failed_id, failed_status = failed_generation.id, failed_generation.status_code
                     await self.db.commit()
 
                     # The failed generation must show up in the file lists
@@ -849,6 +851,10 @@ class GenerationsController(CoreDependencies):
                     await delete_pattern(self.redis, cache_key.generation_file_detail_pattern(user_id))
                     for pattern in cache_key.generation_files_user_lists_patterns(user_id):
                         await delete_pattern(self.redis, pattern)
+                    # Tell Slack like any other failed generation (the row is committed, the alert reads it back)
+                    await asyncio.to_thread(
+                        notify_generation_failed, failed_id, validation_fields["message"], "guardrail", failed_status
+                    )
                     raise rejection
 
             # Build the image URLs for the model: the source first, then the references in order
@@ -1661,6 +1667,7 @@ class GenerationsController(CoreDependencies):
                     self.db.add(failed_generation)
                     await self.db.flush()
                     self.db.add(DfEngineGuardrailValidations(sourceable_id=failed_generation.id, **validation_fields))
+                    failed_id, failed_status = failed_generation.id, failed_generation.status_code
                     await self.db.commit()
 
                     # The failed generation must show up in the file lists
@@ -1669,6 +1676,10 @@ class GenerationsController(CoreDependencies):
                     await delete_pattern(self.redis, cache_key.generation_file_detail_pattern(user_id))
                     for pattern in cache_key.generation_files_user_lists_patterns(user_id):
                         await delete_pattern(self.redis, pattern)
+                    # Tell Slack like any other failed generation (the row is committed, the alert reads it back)
+                    await asyncio.to_thread(
+                        notify_generation_failed, failed_id, validation_fields["message"], "guardrail", failed_status
+                    )
                     raise rejection
 
             # Combine the user's prompt and the feature prompts
