@@ -35,3 +35,17 @@ def test_reupload_lock_released_on_failure(monkeypatch):
     monkeypatch.setattr(base, "sync_client", lambda: redis)
     base._release_reupload_lock(7)
     redis.delete.assert_called_once_with("generation_reupload_lock:7")
+
+
+def test_signed_headers_follow_the_backend_signing_string(monkeypatch):
+    import hashlib, hmac
+    from services import slack_message as sm
+
+    monkeypatch.setattr(sm, "INTERNAL_SERVICE_SECRET", "s3cret")
+    monkeypatch.setattr(sm, "LOGIN_URL", "https://x.test/api")
+    body = '{"a":"https://y"}'
+    h = sm.signed_headers(body)
+    signing = f'POST\napi/system-slack/send-message\n{{"a":"https:\\/\\/y"}}\n{h["X-Timestamp"]}'
+    assert h["X-Signature"] == hmac.new(b"s3cret", signing.encode(), hashlib.sha256).hexdigest()
+    monkeypatch.setattr(sm, "INTERNAL_SERVICE_SECRET", "")
+    assert sm.signed_headers(body) == {}
