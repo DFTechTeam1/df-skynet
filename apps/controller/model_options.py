@@ -209,6 +209,19 @@ class ModelOptionsController(CoreDependencies):
 
             if type:
                 filters += (DfEngineModelOptions.type == type,)  # type: ignore
+            if type == "text":  # chat assistants need a text-only reply in a strict JSON schema (pydantic format)
+                output_modalities = DfEngineModelOptions.architecture["output_modalities"]
+                filters += (
+                    func.json_contains(output_modalities, '"text"') == 1,
+                    func.json_length(output_modalities) == 1,
+                    func.json_contains(DfEngineModelOptions.supported_parameters, '"structured_outputs"') == 1,
+                    not_(
+                        or_(
+                            DfEngineModelOptions.name.icontains("image", autoescape=True),  # type: ignore
+                            DfEngineModelOptions.model_id.icontains("image", autoescape=True),  # type: ignore
+                        )
+                    ),
+                )
             if type == "image":
                 filters += (func.json_length(DfEngineModelOptions.supported_parameters) >= 1,)
             if type == "video":  # same rule as the generation lookup: a model without these can't be used

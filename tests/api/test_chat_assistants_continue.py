@@ -120,7 +120,7 @@ async def test_continue_with_video_the_model_cannot_read_is_422(
         raise_for_status=False,
     )
     assert resp.status_code == 422, resp.text
-    assert resolve_message("chat_assistant_video_not_supported", "en") in resp.json()["message"]
+    assert resolve_message("chat_assistant_video_not_supported", "en").split(" It accepts")[0] in resp.json()["message"]
     assert chat_calls.events == [] and await _count(db_session, session.id) == 2
 
 

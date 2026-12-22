@@ -10,7 +10,7 @@ from sqlalchemy.orm import load_only, selectinload
 from error import AuthorizationError, DataNotFoundError, DataValidationError, ServiceError
 from log import logging
 from middlewares.lang import current_lang
-from schemas.format.openrouter import Attachment, Message, is_audio, is_video, unsupported_media
+from schemas.format.openrouter import Attachment, Message, is_audio, is_image, is_video, unsupported_media
 from schemas.payload.chat_assistants import ContinueSessionPayload
 from schemas.payload.feature_management import FeatureTypes
 from services.chat_project_access import ProjectAccess, ProjectChatAccess, load_admin_settings
@@ -320,7 +320,7 @@ class ContinueChatService:
         ]
 
         # A video needs a model that reads video; a model that doesn't list its modalities is let through
-        if any(is_video(a["path"]) or is_audio(a["path"]) for a in user_attachments):
+        if any(is_video(a["path"]) or is_audio(a["path"]) or is_image(a["path"]) for a in user_attachments):
             model_option = await self.model_option_repo.get_model(
                 columns=(DfEngineModelOptions.id, DfEngineModelOptions.architecture),
                 filters=(DfEngineModelOptions.id == assistant_model["id"],),  # type: ignore
@@ -330,7 +330,9 @@ class ContinueChatService:
             missing = unsupported_media([a["path"] for a in user_attachments], modalities)
             if missing:
                 logging.warning(f"{self.log_prefix} assistant model can't read {missing}: modalities={modalities}")
-                raise DataValidationError(message=f"chat_assistant_{missing}_not_supported")
+                raise DataValidationError(
+                    message=f"chat_assistant_{missing}_not_supported", context={"accepts": ", ".join(modalities)}
+                )
         return user_attachments
 
     def _check_attachment_limit(
