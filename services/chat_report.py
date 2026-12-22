@@ -106,7 +106,7 @@ class ChatReportService:
                     .join(Projects, Projects.id == SESSION.project_id)
                     .join(Users, Users.id == SESSION.created_by)
                     .join(Employees, Employees.id == Users.employee_id)  # users that aren't employees are left out
-                    .where(*in_month, Users.id.not_in(root_user_ids))
+                    .where(*in_month)
                     .group_by(SESSION.id, Projects.name, person)
                     .order_by(Projects.name, person, SESSION.created_at)
                 )
@@ -400,8 +400,9 @@ def build_report(year: int, month: int, data: dict[str, Any]) -> tuple[str, byte
 
 def send_report_email(
     year: int, month: int, recipients: list[str], mail: dict[str, str], html: str, xlsx: bytes
-) -> None:
-    """Runs as a background task: a failure is logged, never raised. `mail` is `ChatReportService.mail_settings`."""
+) -> bool:
+    """Runs as a background task: a failure is logged, never raised; the result says whether it was sent.
+    `mail` is `ChatReportService.mail_settings`."""
     try:
         msg = EmailMessage()
         msg["Subject"] = CHAT_REPORT_SUBJECT.format(year=year, month_name=calendar.month_name[month])
@@ -427,5 +428,7 @@ def send_report_email(
             smtp.login(mail["username"], mail["password"])
             smtp.send_message(msg)
         logging.info(f"chat report sent {year}-{month:02d} to {len(recipients)} recipient(s)")
+        return True
     except Exception:
         logging.exception(f"chat report email failed {year}-{month:02d}")
+        return False
