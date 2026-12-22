@@ -42,11 +42,15 @@ def is_audio(url: str) -> bool:
     return (mimetypes.guess_type(url)[0] or "").startswith("audio/")
 
 
+def is_image(url: str) -> bool:
+    return (mimetypes.guess_type(url)[0] or "").startswith("image/")
+
+
 def unsupported_media(urls: list[str], modalities: Optional[list[str]]) -> Optional[str]:
-    """The first media kind (video or audio) among `urls` that the model's input `modalities` lack, else None.
+    """The first media kind (video, audio or image) among `urls` that the model's input `modalities` lack, else None.
     A model that doesn't list its modalities is let through."""
     if modalities:
-        for kind, check in (("video", is_video), ("audio", is_audio)):
+        for kind, check in (("video", is_video), ("audio", is_audio), ("image", is_image)):
             if kind not in modalities and any(check(url) for url in urls):
                 return kind
     return None

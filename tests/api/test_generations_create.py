@@ -186,7 +186,9 @@ async def test_unknown_reference_is_reported_by_its_index(
     body = _payload(menu, feature, image_model, references=references)
     resp = await authed_client.call("POST", _url(project_task.uid), json=body, raise_for_status=False)
     assert resp.status_code == 422
-    assert resp.json()["message"] == resolve_message("reference_check_failed", "en")
+    assert resp.json()["message"] == resolve_message("reference_check_failed_for_model", "en").format(
+        model=image_model.model_id, accepts="text"
+    )
     assert resp.json()["error"] == {"references.0": [resolve_message("reference_upload_not_found", "en")]}
     assert fake_generation_backends == [] and guardrail.calls == []
 

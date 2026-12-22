@@ -34,6 +34,8 @@ async def test_fetch_filter_by_type(authed_client):
         is_enabled=False,
         is_main=False,
         default_parameters={"temperature": 0.7},
+        architecture={"input_modalities": ["text"], "output_modalities": ["text"]},
+        supported_parameters=["structured_outputs"],
     )
     image_row = DfEngineModelOptionsFactory.create(
         name=f"{prefix}-image", type="image", is_available=True, is_enabled=False, is_main=False
