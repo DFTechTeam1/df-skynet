@@ -11,6 +11,8 @@ from services.mysql.factory.df_engine_menus import DfEngineMenusFactory
 from services.mysql.factory.df_engine_features import DfEngineFeaturesFactory
 from services.mysql.model.df_engine_generations import GenerationKinds
 from services.mysql.model.df_engine_upload_files import UploadFileTypes
+from services.mysql.model.entertainment_task_songs import SONG_STATUS_ON_PROGRESS
+from tests.generation_fixtures import make_song  # noqa: F401  (fixture)
 
 
 def _tree_url(task_uid):
@@ -332,14 +334,18 @@ async def test_upload_saves_rows(authed_client, project_task, user_id, mock_udin
 
 
 @pytest.mark.asyncio
-async def test_upload_for_a_song_task_is_stored_against_the_song(authed_client, project_task, mock_udin, monkeypatch):
+async def test_upload_for_a_song_task_is_stored_against_the_song(
+    authed_client, project_task, mock_udin, monkeypatch, make_song, db_session
+):
     """200 OK; when the resolved task is a song the rows get song_id and no task_id."""
     from services.mysql.model import DfEngineUploadFiles
     from services.mysql import query
 
+    song = await make_song(SONG_STATUS_ON_PROGRESS)  # song_id is a real foreign key
+
     async def fake_task(ctx, task_uid=None, **kwargs):
         return {
-            "id": project_task.id,
+            "id": song.id,
             "is_song": True,
             "project_id": project_task.project_id,
             "project": {"uid": project_task.project.uid, "name": project_task.project.name},
@@ -353,6 +359,10 @@ async def test_upload_for_a_song_task_is_stored_against_the_song(authed_client, 
         "POST", _uploads_url(uuid4()), headers={"content-type": "multipart/form-data; boundary=x"}, content=b"x"
     )
     assert resp.status_code == 200
+    rows = await query(
+        db=db_session, table=DfEngineUploadFiles, filters=(DfEngineUploadFiles.song_id == song.id,), fetch_one=False
+    )
+    assert len(rows) == 1 and rows[0].task_id is None
 
 
 @pytest.mark.asyncio

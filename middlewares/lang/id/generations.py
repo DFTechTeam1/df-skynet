@@ -35,6 +35,7 @@ class GenerationsMessage:
             "parameter_required": "Pengaturan '{parameter}' wajib diisi untuk model ini.",
             "input_references_limit": "Model ini menerima maksimal {max} gambar, termasuk gambar yang diedit, tetapi {total} gambar dipilih.",
             "reference_check_failed": "Beberapa file yang dilampirkan (referensi atau frame) tidak dapat dipakai untuk pembuatan ini. Lihat alasan pada setiap item yang ditandai, lalu hapus atau ganti dan coba lagi.",
+            "reference_check_failed_for_model": "Model ini ({model}) menerima jenis input berikut: {accepts}. Beberapa file yang dilampirkan tidak sesuai, lihat alasan pada setiap item yang ditandai, lalu hapus atau ganti dan coba lagi.",
             "video_references_not_allowed": "Video tidak dapat digunakan sebagai referensi saat membuat atau mengedit gambar. Hapus video tersebut atau pilih gambar.",
             "audio_references_not_allowed": "Audio hanya dapat dilampirkan saat membuat video. Hapus file audio atau pilih gambar.",
             "audio_reference_needs_visual": "Audio tidak dapat menjadi satu-satunya referensi. Tambahkan minimal satu referensi gambar atau video bersama audio.",

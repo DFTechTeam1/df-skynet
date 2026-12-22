@@ -35,6 +35,7 @@ class GenerationsMessage:
             "parameter_required": "The '{parameter}' setting is required for this model. Please fill it in.",
             "input_references_limit": "This model accepts up to {max} images, including the one being edited, but {total} were selected.",
             "reference_check_failed": "Some attached files (references or frames) can't be used with this generation. See the reason next to each marked item, then remove or replace it and try again.",
+            "reference_check_failed_for_model": "This model ({model}) accepts these input types: {accepts}. Some attached files don't match, so see the reason next to each marked item, then remove or replace it and try again.",
             "video_references_not_allowed": "Videos can't be used as references when creating or editing images. Remove the videos or choose images instead.",
             "audio_references_not_allowed": "Audio can only be attached when creating a video. Remove the audio files or choose images instead.",
             "audio_reference_needs_visual": "Audio can't be the only reference. Add at least one image or video reference together with the audio.",

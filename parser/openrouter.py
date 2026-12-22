@@ -29,6 +29,9 @@ def parse_openrouter_payload(
 
     payload: dict[str, Any] = {"model": model_id, "prompt": prompt, **parameter}
 
+    if type == "video" and any(url in audio_urls for url in references):
+        payload["generate_audio"] = True
+
     if frame_images:
         payload["frame_images"] = [
             {"frame_type": frame["frame_type"], "type": "image_url", "image_url": {"url": frame["image"]}}
