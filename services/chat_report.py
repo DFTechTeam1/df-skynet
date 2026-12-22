@@ -106,7 +106,7 @@ class ChatReportService:
                     .join(Projects, Projects.id == SESSION.project_id)
                     .join(Users, Users.id == SESSION.created_by)
                     .join(Employees, Employees.id == Users.employee_id)  # users that aren't employees are left out
-                    .where(*in_month)
+                    .where(*in_month, Users.id.not_in(root_user_ids))
                     .group_by(SESSION.id, Projects.name, person)
                     .order_by(Projects.name, person, SESSION.created_at)
                 )
