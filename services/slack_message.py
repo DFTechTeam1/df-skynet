@@ -1,7 +1,12 @@
+import hashlib
+import hmac
+import json
+import time
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 from httpx import Timeout
 from sqlalchemy import select
-from apps.secret import ERP_EMAIL, ERP_PASSWORD, LOGIN_URL
+from apps.secret import ERP_EMAIL, ERP_PASSWORD, INTERNAL_SERVICE_SECRET, LOGIN_URL
 from log import logging
 from services.api_caller import APICaller
 from services.mysql import get_sync_db
@@ -15,13 +20,27 @@ from services.mysql.model import (
     Projects,
 )
 
-# To add an area: add its name here, then write one notify_*_failed function that passes it to _failure_alert.
 Area = Literal["Generation", "Chat Assistant"]
 
-# Subtitle per generation kind; a kind not listed here shows its raw name.
 PROMPT_SAMPLE = 200  # characters of the user's text shown in a chat alert
 GENERATION_PROMPT_LIMIT = 200  # characters of a generation's prompt shown in an alert, then "..."
 GENERATION_KIND_LABELS = {"image": "Image", "image_edit": "Image edit", "video": "Video"}
+
+
+SLACK_PATH = "/system-slack/send-message"
+
+
+def signed_headers(body: str) -> dict[str, str]:
+    """HMAC headers the backend's `internal.service` middleware wants ("{METHOD}\\n{PATH}\\n{BODY}\\n{TIMESTAMP}").
+    It signs PHP-minified JSON, which escapes "/" as "\\/", so the body is signed that way. Empty without a secret,
+    which is fine for a backend that still takes the bearer token alone (staging)."""
+    if not INTERNAL_SERVICE_SECRET:
+        return {}
+    timestamp = str(int(time.time()))
+    path = urlparse(f"{LOGIN_URL.rstrip('/')}{SLACK_PATH}").path.lstrip("/")
+    signing = "\n".join(["POST", path, body.replace("/", "\\/"), timestamp])
+    signature = hmac.new(INTERNAL_SERVICE_SECRET.encode(), signing.encode(), hashlib.sha256).hexdigest()
+    return {"X-Service-Name": "df-engine", "X-Timestamp": timestamp, "X-Signature": signature}
 
 
 def send_slack_message(
@@ -49,16 +68,25 @@ def send_slack_message(
                 logging.warning(f"slack message login failed {login.status_code}")
                 return
             token = login.json()["data"]["access_token"]
-            res = caller.call_sync(
-                "POST",
-                "/system-slack/send-message",
-                json={
+            body = json.dumps(
+                {
                     "messageTitle": title,
                     "title": title,
                     "sectionBlock": [{"message": text[:section_limit], "type": "mrkdwn"} for text in sections],
                     "contextBlock": [{"message": text, "type": "mrkdwn"} for text in context or []],
                 },
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                separators=(",", ":"),
+            )
+            res = caller.call_sync(
+                "POST",
+                SLACK_PATH,
+                content=body,  # the exact bytes that were signed
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    **signed_headers(body),
+                },
                 raise_for_status=False,
             )
             if res.is_error:
