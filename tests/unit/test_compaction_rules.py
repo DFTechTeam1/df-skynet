@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -336,7 +337,7 @@ def test_a_slack_message_logs_in_then_sends_the_title_sections_and_context(monke
     (_, send_path, *_), kw = caller.call_sync.call_args_list[1]
     assert (login_path, send_path) == ("/auth/login", "/system-slack/send-message")
     assert kw["headers"]["Authorization"] == "Bearer tok"
-    body = kw["json"]
+    body = json.loads(kw["content"])
     assert body["title"] == body["messageTitle"] == "Title"
     assert [b["message"] for b in body["sectionBlock"]] == ["one", "x" * 500]  # a section is cut at 500 characters
     assert body["contextBlock"] == [{"message": "ctx", "type": "mrkdwn"}]
@@ -346,7 +347,7 @@ def test_a_slack_message_logs_in_then_sends_the_title_sections_and_context(monke
 def test_a_slack_message_without_context_sends_an_empty_context(monkeypatch):
     caller = _slack(monkeypatch)
     slack_message.send_slack_message("T", ["s"])
-    assert caller.call_sync.call_args_list[1][1]["json"]["contextBlock"] == []
+    assert json.loads(caller.call_sync.call_args_list[1][1]["content"])["contextBlock"] == []
 
 
 def test_slack_failures_are_only_logged(monkeypatch):

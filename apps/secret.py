@@ -29,6 +29,7 @@ JWT_ISSUER = os.getenv("JWT_ISSUER", "")
 JWT_AUDIENCE = os.getenv("JWT_AUDIENCE", "")
 ERP_EMAIL = os.getenv("ERP_EMAIL", "")
 ERP_PASSWORD = os.getenv("ERP_PASSWORD", "")
+INTERNAL_SERVICE_SECRET = os.getenv("INTERNAL_SERVICE_SECRET", "")
 LOGIN_URL = os.getenv("LOGIN_URL", "")
 BASE_URL = os.getenv("BASE_URL", "")
 CORS_ALLOWED_ORIGINS = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
